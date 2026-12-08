@@ -123,7 +123,7 @@ func normalizeNumbers(value any) any {
 		}
 		return typed
 	case float64:
-		if typed == math.Trunc(typed) && math.Abs(typed) < 1<<53 {
+		if typed == math.Trunc(typed) && typed >= math.MinInt64 && typed < math.MaxInt64 {
 			return int64(typed)
 		}
 		return typed
