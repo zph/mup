@@ -709,6 +709,11 @@ func (h *GenerateConfigHandler) Execute(ctx context.Context, op *plan.PlannedOpe
 		return nil, fmt.Errorf("failed to generate config: %w", err)
 	}
 
+	configContent, err = applyRuntimeConfigParam(configContent, op.Params[paramRuntimeConfig])
+	if err != nil {
+		return nil, err
+	}
+
 	// Upload configuration
 	if err := exec.UploadContent(configContent, configPath); err != nil {
 		return nil, fmt.Errorf("failed to upload config: %w", err)
@@ -725,6 +730,24 @@ func (h *GenerateConfigHandler) Execute(ctx context.Context, op *plan.PlannedOpe
 			"port":        port,
 		},
 	}, nil
+}
+
+// paramRuntimeConfig is the generate-config parameter carrying a node's
+// runtime_config from the topology.
+const paramRuntimeConfig = deploy.ParamRuntimeConfig
+
+// applyRuntimeConfigParam merges the operation's runtime_config, if any, into
+// the rendered config.
+// LOCAL-046
+func applyRuntimeConfigParam(rendered []byte, param interface{}) ([]byte, error) {
+	if param == nil {
+		return rendered, nil
+	}
+	overrides, ok := param.(map[string]interface{})
+	if !ok {
+		return nil, fmt.Errorf("%s parameter must be a mapping, got %T", paramRuntimeConfig, param)
+	}
+	return deploy.ApplyRuntimeConfig(rendered, overrides)
 }
 
 func (h *GenerateConfigHandler) generateMongodConfig(op *plan.PlannedOperation, version, role string, port int, bindIP string) ([]byte, error) {

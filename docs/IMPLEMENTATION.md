@@ -433,6 +433,17 @@ Spec: `docs/specs/local-only-safety-requirements.md` (LOCAL-001 to LOCAL-008).
 - ⏳ Known gap: `cluster deploy --simulate` still resolves (and may download) MongoDB binaries before planning.
 - ❌ SSH executor, remote-mode CLI flags, `ssh_port` and `RemotePathResolver` removed.
 
+## Runtime config (2026-12-07)
+
+Spec: `docs/specs/local-only-safety-requirements.md` (LOCAL-046 to LOCAL-048).
+
+- ✅ **Render** (`pkg/template/runtime_config.go`) - LOCAL-046. `ApplyRuntimeConfig` deep-merges a node's `runtime_config` into the rendered config file. Called by the plan/apply `generate_config` handler (`pkg/operation/handlers.go`, parameter `runtime_config` set by `pkg/deploy/planner.go`) and by `Deployer.Generate*Config` (`pkg/deploy/deploy.go`; playground and upgrade regeneration). Nodes without `runtime_config` get the template output unchanged; for nodes with it, settings the overrides do not touch keep the template's text and comments.
+- ✅ **Precedence** (`pkg/topology/runtime_config.go`) - LOCAL-047. Global and node `runtime_config` merge at every level when the topology file is parsed; the node wins.
+- ✅ **Validation** (`pkg/topology/runtime_config.go`) - LOCAL-048. `Topology.Validate` rejects unknown top-level sections, sections that are not string-keyed mappings, and keys mup manages. `deploy.ApplyRuntimeConfig` repeats the check at render time, because upgrade reads the topology from cluster metadata without validating it.
+- ⏳ Known gap: cluster metadata written before this change holds the old shallow global/node merge (a node's section replaced the global one), so an upgrade of such a cluster renders that merge rather than the LOCAL-047 one. Every generate-config operation now carries a `runtime_config` parameter, `null` when unset.
+- Tests: `pkg/template/runtime_config_test.go`, `pkg/topology/runtime_config_test.go`, `pkg/operation/runtime_config_test.go`, `pkg/deploy/runtime_config_test.go`, e2e `test/e2e/runtime_config_test.go` (deploys a single-node replica set and reads `getParameter`).
+- Example: `runtime_config: {setParameter: {enableTestCommands: 1}}` under `global` or a node enables failpoints and test commands.
+
 ## Follow-up work (2026-11-20)
 
 - ✅ **Handler phases** (`pkg/operation/executor.go`) - LOCAL-030, LOCAL-031. `IsComplete` and `PostHook` are now called. Config generators always regenerate; `start_process` and `start_supervisor` check the supervisor, so a resume no longer trips `port_available` on its own processes.
