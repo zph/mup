@@ -122,15 +122,7 @@ func (t *Topology) applyDefaults() error {
 		if node.ConfigDir == "" {
 			node.ConfigDir = t.Global.ConfigDir
 		}
-		// Merge runtime config
-		if node.RuntimeConfig == nil && t.Global.RuntimeConfig != nil {
-			node.RuntimeConfig = make(map[string]any)
-		}
-		for k, v := range t.Global.RuntimeConfig {
-			if _, exists := node.RuntimeConfig[k]; !exists {
-				node.RuntimeConfig[k] = v
-			}
-		}
+		node.RuntimeConfig = t.nodeRuntimeConfig(node.RuntimeConfig)
 	}
 
 	// Apply defaults to mongos nodes
@@ -145,15 +137,7 @@ func (t *Topology) applyDefaults() error {
 		if node.ConfigDir == "" {
 			node.ConfigDir = t.Global.ConfigDir
 		}
-		// Merge runtime config
-		if node.RuntimeConfig == nil && t.Global.RuntimeConfig != nil {
-			node.RuntimeConfig = make(map[string]any)
-		}
-		for k, v := range t.Global.RuntimeConfig {
-			if _, exists := node.RuntimeConfig[k]; !exists {
-				node.RuntimeConfig[k] = v
-			}
-		}
+		node.RuntimeConfig = t.nodeRuntimeConfig(node.RuntimeConfig)
 	}
 
 	// Apply defaults to config server nodes
@@ -171,15 +155,7 @@ func (t *Topology) applyDefaults() error {
 		if node.ConfigDir == "" {
 			node.ConfigDir = t.Global.ConfigDir
 		}
-		// Merge runtime config
-		if node.RuntimeConfig == nil && t.Global.RuntimeConfig != nil {
-			node.RuntimeConfig = make(map[string]any)
-		}
-		for k, v := range t.Global.RuntimeConfig {
-			if _, exists := node.RuntimeConfig[k]; !exists {
-				node.RuntimeConfig[k] = v
-			}
-		}
+		node.RuntimeConfig = t.nodeRuntimeConfig(node.RuntimeConfig)
 	}
 
 	return nil
@@ -269,7 +245,7 @@ func (t *Topology) Validate() error {
 		}
 	}
 
-	return nil
+	return t.validateRuntimeConfigs()
 }
 
 // GetTopologyType returns the type of topology (standalone, replica_set, sharded)

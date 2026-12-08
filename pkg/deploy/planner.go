@@ -14,6 +14,7 @@ import (
 	"github.com/zph/mup/pkg/paths"
 	"github.com/zph/mup/pkg/plan"
 	"github.com/zph/mup/pkg/supervisor"
+	"github.com/zph/mup/pkg/template"
 	"github.com/zph/mup/pkg/topology"
 )
 
@@ -357,6 +358,35 @@ func (p *DeployPlanner) generatePreparePhase() plan.PlannedPhase {
 	}
 }
 
+// ParamRuntimeConfig is the generate-config operation parameter carrying a
+// node's runtime_config.
+const ParamRuntimeConfig = "runtime_config"
+
+// runtimeConfigParam returns a node's runtime_config as an operation
+// parameter, or nil when the node has none.
+// LOCAL-046
+func runtimeConfigParam(runtimeConfig map[string]any) interface{} {
+	if len(runtimeConfig) == 0 {
+		return nil
+	}
+	return runtimeConfig
+}
+
+// ApplyRuntimeConfig validates a node's runtime_config and merges it into a
+// rendered config file. Validating here as well as in Topology.Validate covers
+// topologies read back from cluster metadata and plans read back from disk.
+// LOCAL-046, LOCAL-048
+func ApplyRuntimeConfig(rendered []byte, runtimeConfig map[string]any) ([]byte, error) {
+	if err := topology.ValidateRuntimeConfig(runtimeConfig); err != nil {
+		return nil, fmt.Errorf("%s: %w", ParamRuntimeConfig, err)
+	}
+	merged, err := template.ApplyRuntimeConfig(rendered, runtimeConfig)
+	if err != nil {
+		return nil, fmt.Errorf("failed to apply %s: %w", ParamRuntimeConfig, err)
+	}
+	return merged, nil
+}
+
 // generateDeployPhase generates the deploy phase operations
 func (p *DeployPlanner) generateDeployPhase() plan.PlannedPhase {
 	operations := make([]plan.PlannedOperation, 0)
@@ -380,15 +410,16 @@ func (p *DeployPlanner) generateDeployPhase() plan.PlannedPhase {
 				Port: cs.Port,
 			},
 			Params: map[string]interface{}{
-				"config_path": configPath,
-				"replica_set": cs.ReplicaSet,
-				"role":        "configsvr",
-				"version":     p.version,
-				"variant":     p.variant.String(),
-				"port":        cs.Port,
-				"data_dir":    dataDir,
-				"log_dir":     logDir,
-				"bind_ip":     "127.0.0.1,::1", // Bind to both IPv4 and IPv6
+				"config_path":      configPath,
+				"replica_set":      cs.ReplicaSet,
+				"role":             "configsvr",
+				"version":          p.version,
+				"variant":          p.variant.String(),
+				"port":             cs.Port,
+				"data_dir":         dataDir,
+				"log_dir":          logDir,
+				"bind_ip":          "127.0.0.1,::1", // Bind to both IPv4 and IPv6
+				ParamRuntimeConfig: runtimeConfigParam(cs.RuntimeConfig),
 			},
 			Changes: []plan.Change{
 				{
@@ -432,15 +463,16 @@ func (p *DeployPlanner) generateDeployPhase() plan.PlannedPhase {
 				Port: node.Port,
 			},
 			Params: map[string]interface{}{
-				"config_path": configPath,
-				"replica_set": node.ReplicaSet,
-				"role":        role,
-				"version":     p.version,
-				"variant":     p.variant.String(),
-				"port":        node.Port,
-				"data_dir":    dataDir,
-				"log_dir":     logDir,
-				"bind_ip":     "127.0.0.1,::1", // Bind to both IPv4 and IPv6
+				"config_path":      configPath,
+				"replica_set":      node.ReplicaSet,
+				"role":             role,
+				"version":          p.version,
+				"variant":          p.variant.String(),
+				"port":             node.Port,
+				"data_dir":         dataDir,
+				"log_dir":          logDir,
+				"bind_ip":          "127.0.0.1,::1", // Bind to both IPv4 and IPv6
+				ParamRuntimeConfig: runtimeConfigParam(node.RuntimeConfig),
 			},
 			Changes: []plan.Change{
 				{
@@ -472,14 +504,15 @@ func (p *DeployPlanner) generateDeployPhase() plan.PlannedPhase {
 				Port: mongos.Port,
 			},
 			Params: map[string]interface{}{
-				"config_path": configPath,
-				"role":        "mongos",
-				"version":     p.version,
-				"variant":     p.variant.String(),
-				"port":        mongos.Port,
-				"log_dir":     logDir,
-				"bind_ip":     "127.0.0.1,::1", // Bind to both IPv4 and IPv6
-				"config_db":   configDB,
+				"config_path":      configPath,
+				"role":             "mongos",
+				"version":          p.version,
+				"variant":          p.variant.String(),
+				"port":             mongos.Port,
+				"log_dir":          logDir,
+				"bind_ip":          "127.0.0.1,::1", // Bind to both IPv4 and IPv6
+				"config_db":        configDB,
+				ParamRuntimeConfig: runtimeConfigParam(mongos.RuntimeConfig),
 			},
 			Changes: []plan.Change{
 				{

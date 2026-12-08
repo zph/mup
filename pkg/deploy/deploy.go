@@ -187,8 +187,14 @@ func (d *Deployer) GenerateMongodConfig(node topology.MongodNode) error {
 		return fmt.Errorf("failed to execute template: %w", err)
 	}
 
+	// LOCAL-046
+	content, err := ApplyRuntimeConfig(buf.Bytes(), node.RuntimeConfig)
+	if err != nil {
+		return err
+	}
+
 	// Upload configuration
-	if err := exec.UploadContent(buf.Bytes(), configPath); err != nil {
+	if err := exec.UploadContent(content, configPath); err != nil {
 		return fmt.Errorf("failed to upload config: %w", err)
 	}
 
@@ -235,8 +241,14 @@ func (d *Deployer) GenerateMongosConfig(node topology.MongosNode) error {
 		return fmt.Errorf("failed to execute template: %w", err)
 	}
 
+	// LOCAL-046
+	content, err := ApplyRuntimeConfig(buf.Bytes(), node.RuntimeConfig)
+	if err != nil {
+		return err
+	}
+
 	// Upload configuration
-	if err := exec.UploadContent(buf.Bytes(), configPath); err != nil {
+	if err := exec.UploadContent(content, configPath); err != nil {
 		return fmt.Errorf("failed to upload config: %w", err)
 	}
 
@@ -302,8 +314,14 @@ func (d *Deployer) GenerateConfigServerConfig(node topology.ConfigNode) error {
 		return fmt.Errorf("failed to execute template: %w", err)
 	}
 
+	// LOCAL-046
+	content, err := ApplyRuntimeConfig(buf.Bytes(), node.RuntimeConfig)
+	if err != nil {
+		return err
+	}
+
 	// Upload configuration
-	if err := exec.UploadContent(buf.Bytes(), configPath); err != nil {
+	if err := exec.UploadContent(content, configPath); err != nil {
 		return fmt.Errorf("failed to upload config: %w", err)
 	}
 

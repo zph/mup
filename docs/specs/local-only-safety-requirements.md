@@ -110,3 +110,9 @@ cover destroy safety, deploy input validation, and simulation purity.
 - **LOCAL-043**: WHEN an exact MongoDB version is requested and its package is already cached, the system SHALL NOT contact the network; the version index fetch SHALL be bounded by a timeout, and IF it fails while an older copy is cached THEN the system SHALL use that copy.
 - **LOCAL-044**: WHEN unpacking a `.deb` package, the system SHALL read the package without external archive tools for gzip, zstd and uncompressed payloads, and SHALL extract only the server executables located directly in `usr/bin`.
 - **LOCAL-045**: WHEN verifying cluster health, the system SHALL wait up to a time limit for every node port to be listening before failing.
+
+## Runtime config
+
+- **LOCAL-046**: WHEN rendering the configuration file of a mongod, config server or mongos node, the system SHALL merge that node's `runtime_config` into the rendered configuration at every nesting level, so that a setting such as `setParameter.enableTestCommands` appears in the file.
+- **LOCAL-047**: WHEN a topology sets `runtime_config` both under `global` and on a node, the system SHALL merge the two key by key at every nesting level, and WHERE both set the same key the node's value SHALL take precedence.
+- **LOCAL-048**: IF a `runtime_config` names an unknown top-level section, sets a key that mup manages (`net.port`, `net.bindIp`, `net.bindIpAll`, `storage.dbPath`, `systemLog.path`, `systemLog.destination`, `processManagement.fork`, `processManagement.pidFilePath`, `replication.replSetName`, `sharding.clusterRole`, `sharding.configDB`), or holds a section that is not a mapping with string keys, THEN the system SHALL reject the topology at validation and name the offending key; the system SHALL apply the same check again when rendering a configuration file and SHALL NOT write the file IF it fails.
