@@ -709,7 +709,7 @@ func (h *GenerateConfigHandler) Execute(ctx context.Context, op *plan.PlannedOpe
 		return nil, fmt.Errorf("failed to generate config: %w", err)
 	}
 
-	configContent, err = applyRuntimeConfigParam(configContent, op.Params[paramRuntimeConfig])
+	configContent, err = applyRuntimeConfigParam(configContent, op.Params[paramRuntimeConfig], nodeKindForRole(role))
 	if err != nil {
 		return nil, err
 	}
@@ -739,7 +739,7 @@ const paramRuntimeConfig = deploy.ParamRuntimeConfig
 // applyRuntimeConfigParam merges the operation's runtime_config, if any, into
 // the rendered config.
 // LOCAL-046
-func applyRuntimeConfigParam(rendered []byte, param interface{}) ([]byte, error) {
+func applyRuntimeConfigParam(rendered []byte, param interface{}, kind topology.NodeKind) ([]byte, error) {
 	if param == nil {
 		return rendered, nil
 	}
@@ -747,7 +747,14 @@ func applyRuntimeConfigParam(rendered []byte, param interface{}) ([]byte, error)
 	if !ok {
 		return nil, fmt.Errorf("%s parameter must be a mapping, got %T", paramRuntimeConfig, param)
 	}
-	return deploy.ApplyRuntimeConfig(rendered, overrides)
+	return deploy.ApplyRuntimeConfig(rendered, overrides, kind)
+}
+
+func nodeKindForRole(role string) topology.NodeKind {
+	if role == nodeTypeMongos {
+		return topology.NodeKindMongos
+	}
+	return topology.NodeKindMongod
 }
 
 func (h *GenerateConfigHandler) generateMongodConfig(op *plan.PlannedOperation, version, role string, port int, bindIP string) ([]byte, error) {

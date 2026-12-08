@@ -127,6 +127,14 @@ func (lu *LocalUpgrader) ValidatePrerequisites(ctx context.Context) error {
 	}
 	fmt.Printf("✓ (meta.yaml: %s)\n", lu.clusterMeta.Version)
 
+	// LOCAL-050: configs are regenerated from the stored topology later on
+	fmt.Print("  Validating stored runtime_config... ")
+	if err := validateStoredRuntimeConfig(lu.clusterMeta.Topology); err != nil {
+		fmt.Println("✗")
+		return err
+	}
+	fmt.Println("✓")
+
 	// 2. Validate upgrade path
 	fmt.Print("  Validating upgrade path... ")
 	if err := ValidateUpgradePathStrings(lu.config.FromVersion, lu.config.ToVersion); err != nil {
@@ -1491,6 +1499,20 @@ func createProcessLogDirs(versionDir string, topo *topology.Topology) error {
 		if err := os.MkdirAll(filepath.Join(versionDir, processDir, "log"), 0755); err != nil {
 			return fmt.Errorf("failed to create log dir for %s: %w", processDir, err)
 		}
+	}
+	return nil
+}
+
+// validateStoredRuntimeConfig checks the runtime_config held in cluster
+// metadata, which the upgrade renders into the new version's config files.
+// LOCAL-050
+func validateStoredRuntimeConfig(topo *topology.Topology) error {
+	if topo == nil {
+		return nil
+	}
+	if err := topo.ValidateRuntimeConfigs(); err != nil {
+		return fmt.Errorf("%w\n  The cluster's meta.yaml holds a runtime_config the upgrade cannot render.\n"+
+			"  Remove or correct that setting in meta.yaml and run the upgrade again", err)
 	}
 	return nil
 }

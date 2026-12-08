@@ -188,7 +188,7 @@ func (d *Deployer) GenerateMongodConfig(node topology.MongodNode) error {
 	}
 
 	// LOCAL-046
-	content, err := ApplyRuntimeConfig(buf.Bytes(), node.RuntimeConfig)
+	content, err := ApplyRuntimeConfig(buf.Bytes(), node.RuntimeConfig, topology.NodeKindMongod)
 	if err != nil {
 		return err
 	}
@@ -242,7 +242,7 @@ func (d *Deployer) GenerateMongosConfig(node topology.MongosNode) error {
 	}
 
 	// LOCAL-046
-	content, err := ApplyRuntimeConfig(buf.Bytes(), node.RuntimeConfig)
+	content, err := ApplyRuntimeConfig(buf.Bytes(), node.RuntimeConfig, topology.NodeKindMongos)
 	if err != nil {
 		return err
 	}
@@ -315,7 +315,7 @@ func (d *Deployer) GenerateConfigServerConfig(node topology.ConfigNode) error {
 	}
 
 	// LOCAL-046
-	content, err := ApplyRuntimeConfig(buf.Bytes(), node.RuntimeConfig)
+	content, err := ApplyRuntimeConfig(buf.Bytes(), node.RuntimeConfig, topology.NodeKindMongod)
 	if err != nil {
 		return err
 	}

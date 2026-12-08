@@ -122,7 +122,7 @@ func (t *Topology) applyDefaults() error {
 		if node.ConfigDir == "" {
 			node.ConfigDir = t.Global.ConfigDir
 		}
-		node.RuntimeConfig = t.nodeRuntimeConfig(node.RuntimeConfig)
+		node.RuntimeConfig = t.nodeRuntimeConfig(node.RuntimeConfig, NodeKindMongod)
 	}
 
 	// Apply defaults to mongos nodes
@@ -137,7 +137,7 @@ func (t *Topology) applyDefaults() error {
 		if node.ConfigDir == "" {
 			node.ConfigDir = t.Global.ConfigDir
 		}
-		node.RuntimeConfig = t.nodeRuntimeConfig(node.RuntimeConfig)
+		node.RuntimeConfig = t.nodeRuntimeConfig(node.RuntimeConfig, NodeKindMongos)
 	}
 
 	// Apply defaults to config server nodes
@@ -155,7 +155,7 @@ func (t *Topology) applyDefaults() error {
 		if node.ConfigDir == "" {
 			node.ConfigDir = t.Global.ConfigDir
 		}
-		node.RuntimeConfig = t.nodeRuntimeConfig(node.RuntimeConfig)
+		node.RuntimeConfig = t.nodeRuntimeConfig(node.RuntimeConfig, NodeKindMongod)
 	}
 
 	return nil
@@ -245,7 +245,7 @@ func (t *Topology) Validate() error {
 		}
 	}
 
-	return t.validateRuntimeConfigs()
+	return t.ValidateRuntimeConfigs()
 }
 
 // GetTopologyType returns the type of topology (standalone, replica_set, sharded)

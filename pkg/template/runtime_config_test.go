@@ -65,3 +65,13 @@ func TestApplyRuntimeConfig_RendersWholeFloatsAsIntegers(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, string(merged), "enableTestCommands: 1\n")
 }
+
+// LOCAL-046: a large whole number from a JSON plan file is not written in
+// exponent notation.
+func TestApplyRuntimeConfig_RendersLargeWholeFloatsAsIntegers(t *testing.T) {
+	const largeValue = float64(1 << 60)
+	merged, err := ApplyRuntimeConfig([]byte(renderedMongodFixture),
+		map[string]any{"setParameter": map[string]any{"big": largeValue}})
+	require.NoError(t, err)
+	assert.Contains(t, string(merged), "big: 1152921504606846976\n")
+}

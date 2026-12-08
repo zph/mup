@@ -191,3 +191,28 @@ func TestGenerateConfig_RejectsManagedKeyInRuntimeConfigParam(t *testing.T) {
 	assert.Contains(t, err.Error(), "net.port")
 	assert.NoFileExists(t, configPath)
 }
+
+// LOCAL-049: a mongos config refuses sections only mongod accepts.
+func TestGenerateConfig_MongosRejectsMongodOnlySection(t *testing.T) {
+	handler, err := NewGenerateConfigHandler()
+	require.NoError(t, err)
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "mongos.conf")
+	op := &plan.PlannedOperation{
+		Type: plan.OpGenerateConfig,
+		Params: map[string]interface{}{
+			"config_path":    configPath,
+			"role":           "mongos",
+			"version":        runtimeConfigTestVersion,
+			"port":           30002,
+			"log_dir":        filepath.Join(dir, "log"),
+			"config_db":      "cfg/localhost:30003",
+			"runtime_config": map[string]interface{}{"storage": map[string]interface{}{"directoryPerDB": true}},
+		},
+	}
+
+	_, err = handler.Execute(context.Background(), op, executor.NewLocalExecutor())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "storage")
+	assert.NoFileExists(t, configPath)
+}

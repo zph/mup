@@ -80,16 +80,22 @@ func TestRuntimeConfig_ValidationRejectsInvalidKeys(t *testing.T) {
 		name          string
 		runtimeConfig map[string]any
 		wantErr       string
+		// mongosWantErr is set where a mongos node is refused for naming a
+		// mongod-only section (LOCAL-049) before the key itself is looked at.
+		mongosWantErr string
 	}{
-		{"unknown top-level section", map[string]any{"setParameters": map[string]any{"a": 1}}, "setParameters"},
-		{"managed port", map[string]any{"net": map[string]any{"port": 1}}, "net.port"},
-		{"managed dbPath", map[string]any{"storage": map[string]any{"dbPath": "/x"}}, "storage.dbPath"},
-		{"managed replSetName", map[string]any{"replication": map[string]any{"replSetName": "x"}}, "replication.replSetName"},
-		{"section holding managed keys replaced by a scalar", map[string]any{"net": "oops"}, "net"},
-		{"bind to all interfaces", map[string]any{"net": map[string]any{"bindIpAll": true}}, "net.bindIpAll"},
-		{"non-string key", map[string]any{setParameterSection: map[any]any{1: "x"}}, setParameterSection},
-		{"nested non-string key", map[string]any{"storage": map[string]any{"wiredTiger": map[any]any{1: "x"}}}, "storage.wiredTiger"},
-		{"section that must be a mapping", map[string]any{setParameterSection: "enableTestCommands"}, setParameterSection},
+		{"unknown top-level section", map[string]any{"setParameters": map[string]any{"a": 1}}, "setParameters", ""},
+		{"managed port", map[string]any{"net": map[string]any{"port": 1}}, "net.port", ""},
+		{"managed dbPath", map[string]any{"storage": map[string]any{"dbPath": "/x"}}, "storage.dbPath", "storage is not a mongos"},
+		{"managed replSetName", map[string]any{"replication": map[string]any{"replSetName": "x"}}, "replication.replSetName", "replication is not a mongos"},
+		{"section holding managed keys replaced by a scalar", map[string]any{"net": "oops"}, "net", ""},
+		{"bind to all interfaces", map[string]any{"net": map[string]any{"bindIpAll": true}}, "net.bindIpAll", ""},
+		{"non-string key", map[string]any{setParameterSection: map[any]any{1: "x"}}, setParameterSection, ""},
+		{"nested non-string key", map[string]any{"storage": map[string]any{"wiredTiger": map[any]any{1: "x"}}}, "storage.wiredTiger", "storage is not a mongos"},
+		{"null value", map[string]any{"net": map[string]any{"tls": nil}}, "net.tls", ""},
+		{"null value in a list", map[string]any{setParameterSection: map[string]any{"a": []any{nil}}}, "setParameter.a", ""},
+		{"merge key", map[string]any{"net": map[string]any{"<<": map[string]any{"maxIncomingConnections": 1}}}, "net.<<", ""},
+		{"section that must be a mapping", map[string]any{setParameterSection: "enableTestCommands"}, setParameterSection, ""},
 	}
 
 	for _, tt := range tests {
@@ -109,7 +115,11 @@ func TestRuntimeConfig_ValidationRejectsInvalidKeys(t *testing.T) {
 				err := topo.Validate()
 				require.Error(t, err, scope)
 				assert.Contains(t, err.Error(), "runtime_config", scope)
-				assert.Contains(t, err.Error(), tt.wantErr, scope)
+				wantErr := tt.wantErr
+				if scope == "mongos" && tt.mongosWantErr != "" {
+					wantErr = tt.mongosWantErr
+				}
+				assert.Contains(t, err.Error(), wantErr, scope)
 			}
 		})
 	}
@@ -138,8 +148,57 @@ func TestRuntimeConfig_ValidationRejectsEveryManagedKey(t *testing.T) {
 	for _, path := range managed {
 		section, key, found := strings.Cut(path, ".")
 		require.True(t, found)
-		err := ValidateRuntimeConfig(map[string]any{section: map[string]any{key: "x"}})
+		err := ValidateRuntimeConfig(map[string]any{section: map[string]any{key: "x"}}, NodeKindMongod)
 		require.Error(t, err, path)
 		assert.Contains(t, err.Error(), path)
+	}
+}
+
+// LOCAL-049: sections only mongod accepts are not handed down to mongos nodes.
+func TestRuntimeConfig_MongosDoesNotInheritMongodOnlySections(t *testing.T) {
+	topo := parseTopologyYAML(t, `
+global:
+  runtime_config:
+    setParameter:
+      enableTestCommands: 1
+    storage:
+      wiredTiger:
+        engineConfig:
+          cacheSizeGB: 2
+    replication:
+      oplogSizeMB: 100
+mongod_servers:
+  - host: localhost
+    port: 30000
+    replica_set: shard1
+mongos_servers:
+  - host: localhost
+    port: 30002
+config_servers:
+  - host: localhost
+    port: 30003
+    replica_set: cfg
+`)
+	require.NoError(t, topo.Validate())
+
+	assert.Equal(t, map[string]any{setParameterSection: map[string]any{"enableTestCommands": 1}},
+		topo.Mongos[0].RuntimeConfig)
+	assert.Equal(t, topo.Global.RuntimeConfig, topo.Mongod[0].RuntimeConfig)
+	assert.Equal(t, topo.Global.RuntimeConfig, topo.ConfigSvr[0].RuntimeConfig)
+}
+
+// LOCAL-049: a mongos node that names a mongod-only section itself is rejected.
+func TestRuntimeConfig_MongosRejectsMongodOnlySections(t *testing.T) {
+	for _, section := range []string{"storage", "replication", "snmp"} {
+		runtimeConfig := map[string]any{section: map[string]any{"x": 1}}
+
+		mongos := &Topology{Mongos: []MongosNode{{Host: "localhost", Port: runtimeConfigTestPort, RuntimeConfig: runtimeConfig}}}
+		err := mongos.Validate()
+		require.Error(t, err, section)
+		assert.Contains(t, err.Error(), section)
+		assert.Contains(t, err.Error(), NodeKindMongos.String())
+
+		mongod := &Topology{Mongod: []MongodNode{{Host: "localhost", Port: runtimeConfigTestPort, RuntimeConfig: runtimeConfig}}}
+		assert.NoError(t, mongod.Validate(), section)
 	}
 }

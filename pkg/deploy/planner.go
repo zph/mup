@@ -375,9 +375,9 @@ func runtimeConfigParam(runtimeConfig map[string]any) interface{} {
 // ApplyRuntimeConfig validates a node's runtime_config and merges it into a
 // rendered config file. Validating here as well as in Topology.Validate covers
 // topologies read back from cluster metadata and plans read back from disk.
-// LOCAL-046, LOCAL-048
-func ApplyRuntimeConfig(rendered []byte, runtimeConfig map[string]any) ([]byte, error) {
-	if err := topology.ValidateRuntimeConfig(runtimeConfig); err != nil {
+// LOCAL-046, LOCAL-048, LOCAL-049
+func ApplyRuntimeConfig(rendered []byte, runtimeConfig map[string]any, kind topology.NodeKind) ([]byte, error) {
+	if err := topology.ValidateRuntimeConfig(runtimeConfig, kind); err != nil {
 		return nil, fmt.Errorf("%s: %w", ParamRuntimeConfig, err)
 	}
 	merged, err := template.ApplyRuntimeConfig(rendered, runtimeConfig)

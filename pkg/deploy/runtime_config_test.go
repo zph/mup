@@ -74,6 +74,26 @@ func TestDeployerGenerateConfigs_RejectManagedKeys(t *testing.T) {
 		"config server": deployer.GenerateConfigServerConfig(configSvr),
 	} {
 		require.Error(t, err, name)
-		assert.Contains(t, err.Error(), "storage.dbPath", name)
+		assert.Contains(t, err.Error(), "storage", name)
 	}
+
+	assert.NoFileExists(t, filepath.Join(deployer.getNodeConfigDir(mongod.Host, mongod.Port, ""), "mongod.conf"))
+	assert.NoFileExists(t, filepath.Join(deployer.getNodeConfigDirWithType(mongos.Host, mongos.Port, "", "mongos"), "mongos.conf"))
+	assert.NoFileExists(t, filepath.Join(deployer.getNodeConfigDirWithType(configSvr.Host, configSvr.Port, "", "config"), "config.conf"))
+}
+
+// LOCAL-049: a regenerated mongos config refuses sections only mongod accepts.
+func TestDeployerGenerateMongosConfig_RejectsMongodOnlySection(t *testing.T) {
+	mongos := topology.MongosNode{
+		Host: "localhost", Port: plannerTestPort,
+		RuntimeConfig: map[string]any{"replication": map[string]any{"oplogSizeMB": 100}},
+	}
+	topo := &topology.Topology{Mongos: []topology.MongosNode{mongos}}
+	deployer, err := NewConfigRegenerator(runtimeConfigTestCluster, plannerTestVersion, VariantMongo, topo, t.TempDir(), "")
+	require.NoError(t, err)
+
+	err = deployer.GenerateMongosConfig(mongos)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "replication")
+	assert.NoFileExists(t, filepath.Join(deployer.getNodeConfigDirWithType(mongos.Host, mongos.Port, "", "mongos"), "mongos.conf"))
 }
