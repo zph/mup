@@ -28,6 +28,7 @@ type DeployPlanner struct {
 	executors    map[string]executor.Executor
 	metaDir      string
 	isLocal      bool
+	binaryBundle string
 	binPath      string
 	dryRun       bool
 	layout       *paths.ClusterLayout     // REQ-PM-009 to REQ-PM-015
@@ -51,6 +52,7 @@ func NewDeployPlanner(config *PlannerConfig) (*DeployPlanner, error) {
 		executors:    config.Executors,
 		metaDir:      config.MetaDir,
 		isLocal:      config.IsLocal,
+		binaryBundle: config.BinaryBundle,
 		binPath:      config.BinPath,
 		dryRun:       config.DryRun,
 		layout:       layout,
@@ -67,6 +69,7 @@ type PlannerConfig struct {
 	Executors   map[string]executor.Executor
 	MetaDir     string
 	IsLocal     bool
+	BinaryBundle string
 	BinPath     string
 	DryRun      bool
 }
@@ -209,6 +212,20 @@ func (p *DeployPlanner) Validate(ctx context.Context) (plan.ValidationResult, er
 		}
 	}
 
+	// BUNDLE-008: When deploying a sharded cluster from a custom binary bundle, ensure mongos is present.
+	if p.binaryBundle != "" && len(p.topology.Mongos) > 0 && p.binPath != "" {
+		binPath := p.binPath
+		runner.AddFunc(plan.MeasuredCheck(
+			"custom_bundle_mongos",
+			func(ctx context.Context) (string, error) {
+				if err := verifyExecutableBinary(binPath, "mongos"); err != nil {
+					return "", fmt.Errorf("custom binary bundle is missing executable mongos required for sharded cluster: %w", err)
+				}
+				return fmt.Sprintf("mongos present in %s", binPath), nil
+			},
+		))
+	}
+
 	// Run all validations
 	result := runner.Run(ctx)
 
@@ -222,18 +239,24 @@ func (p *DeployPlanner) generatePreparePhase() plan.PlannedPhase {
 
 	// Operation: Download binary
 	binaryPath := filepath.Join(p.binPath, fmt.Sprintf("mongodb-%s-%s", p.variant.String(), p.version))
+	binaryParams := map[string]string{
+		"version": p.version,
+		"variant": p.variant.String(),
+		"path":    binaryPath,
+	}
+	binaryDesc := fmt.Sprintf("Download MongoDB %s (%s) binary to %s", p.version, p.variant.String(), binaryPath)
+	if p.binaryBundle != "" {
+		binaryParams["binary_bundle"] = p.binaryBundle
+		binaryDesc = fmt.Sprintf("Install custom MongoDB %s binary bundle %s to %s", p.version, p.binaryBundle, p.binPath)
+	}
 	operations = append(operations, plan.PlannedOperation{
 		ID:          plan.NewOperationID("prepare", opIndex),
 		Type:        plan.OpDownloadBinary,
-		Description: fmt.Sprintf("Download MongoDB %s (%s) binary to %s", p.version, p.variant.String(), binaryPath),
+		Description: binaryDesc,
 		Target: plan.OperationTarget{
 			Type: "binary",
 			Name: fmt.Sprintf("mongodb-%s", p.version),
-			Params: map[string]string{
-				"version": p.version,
-				"variant": p.variant.String(),
-				"path":    binaryPath,
-			},
+			Params: binaryParams,
 		},
 		Changes: []plan.Change{
 			{

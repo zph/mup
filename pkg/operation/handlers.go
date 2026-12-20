@@ -79,6 +79,7 @@ func (h *DownloadBinaryHandler) Execute(ctx context.Context, op *plan.PlannedOpe
 	// Get parameters from Target.Params
 	version := op.Target.Params["version"]
 	variantStr := op.Target.Params["variant"]
+	binaryBundle := op.Target.Params["binary_bundle"]
 
 	// Parse variant
 	var variant deploy.Variant
@@ -93,6 +94,27 @@ func (h *DownloadBinaryHandler) Execute(ctx context.Context, op *plan.PlannedOpe
 
 	// Determine platform
 	platform := deploy.GetCurrentPlatform()
+
+	if binaryBundle != "" {
+		if isSimulated(exec) {
+			return simulatedResult(exec, op, fmt.Sprintf("install custom MongoDB %s binary bundle from %s", version, binaryBundle))
+		}
+		binPath, err := h.binaryMgr.InstallLocalBundle(binaryBundle, version, platform)
+		if err != nil {
+			return nil, fmt.Errorf("failed to install custom binary bundle: %w", err)
+		}
+		return &apply.OperationResult{
+			Success: true,
+			Output:  fmt.Sprintf("Installed custom MongoDB %s binaries from %s to %s", version, binaryBundle, binPath),
+			Changes: op.Changes,
+			Metadata: map[string]interface{}{
+				"bin_path":      binPath,
+				"version":       version,
+				"variant":       variantStr,
+				"binary_bundle": binaryBundle,
+			},
+		}, nil
+	}
 
 	if isSimulated(exec) {
 		return simulatedResult(exec, op, fmt.Sprintf("download MongoDB %s (%s) binaries", version, variantStr))

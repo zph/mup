@@ -246,6 +246,22 @@ func (d *Deployer) prepareBinaries(ctx context.Context) error {
 	}
 	defer func() { _ = bm.Close() }()
 
+	// BUNDLE-007: When a local custom binary bundle is provided, install from it instead of downloading.
+	if d.binaryBundle != "" {
+		binPath, err := bm.InstallLocalBundle(d.binaryBundle, d.version, GetCurrentPlatform())
+		if err != nil {
+			return fmt.Errorf("failed to install custom binary bundle %q: %w", d.binaryBundle, err)
+		}
+		if len(d.topology.Mongos) > 0 {
+			if err := verifyExecutableBinary(binPath, "mongos"); err != nil {
+				return fmt.Errorf("sharded topology requires executable mongos in custom binary bundle: %w", err)
+			}
+		}
+		d.binPath = binPath
+		fmt.Printf("  ✓ Custom MongoDB binaries ready: %s\n", binPath)
+		return nil
+	}
+
 	// Collect all unique platforms from hosts
 	platforms, err := d.CollectPlatforms(ctx)
 	if err != nil {

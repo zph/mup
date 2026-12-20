@@ -40,6 +40,7 @@ type LocalNodeOperations struct {
 	// Version strings
 	fromVersion string // e.g., "4.0"
 	toVersion   string // e.g., "4.2"
+	binaryBundle string
 }
 
 // NewLocalNodeOperations creates a new LocalNodeOperations instance
@@ -61,6 +62,7 @@ func NewLocalNodeOperations(
 		oldVersionDir: oldVersionDir,
 		fromVersion:   config.FromVersion,
 		toVersion:     config.ToVersion,
+		binaryBundle:  config.BinaryBundle,
 	}
 }
 
@@ -188,7 +190,13 @@ func (ops *LocalNodeOperations) PrepareBinaries(ctx context.Context, version str
 	platform := deploy.GetCurrentPlatform()
 
 	// Download binaries to cache
-	binPath, err := ops.binaryMgr.GetBinPathWithVariant(version, variant, platform)
+	var binPath string
+	var err error
+	if ops.binaryBundle != "" {
+		binPath, err = ops.binaryMgr.InstallLocalBundle(ops.binaryBundle, version, platform)
+	} else {
+		binPath, err = ops.binaryMgr.GetBinPathWithVariant(version, variant, platform)
+	}
 	if err != nil {
 		return fmt.Errorf("failed to get binaries: %w", err)
 	}

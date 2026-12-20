@@ -1940,3 +1940,9 @@ ok  	github.com/zph/mup/test/e2e	137.380s
 4. **Centralized Utilities Prevent Duplication**: Creating `pkg/mongo/version.go` ensures consistent version handling across deploy, display, and connection commands
 
 5. **IPv6 Support Is Critical**: Modern systems often prefer IPv6; MongoDB must bind to both IPv4 and IPv6 for universal connectivity
+
+## Custom Binary Bundles (`BUNDLE-001..008`)
+
+- Spec: `docs/specs/custom-binary-bundle-requirements.md`.
+- `BinaryManager.InstallLocalBundle` (`pkg/deploy/custom_bundle.go`) accepts a local MongoDB-formatted `.tgz`/`.tar.gz` archive, `.zip` archive, extracted root directory (`<root>/bin/mongod`), or direct `bin/` directory (`<dir>/mongod`), validates executable `mongod` and archive path safety, preserves any bundled shell (`mongosh`/`mongo`) or installs the pinned shell via `ensureShell`, and publishes into a content-addressed cache slot `<packages>/custom-<version>-<sha256[:12]>-<os>-<arch>/bin`.
+- `--binary-bundle <path>` is wired through `mup cluster deploy` (including plan `OpDownloadBinary` `binary_bundle` parameter, `DownloadBinaryHandler`, and sharded `mongos` validation), `mup cluster upgrade` (`LocalUpgrader` and `LocalNodeOperations`), and `mup playground start` (`Deployer.prepareBinaries`).

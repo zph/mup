@@ -223,7 +223,12 @@ func (lu *LocalUpgrader) ValidatePrerequisites(ctx context.Context) error {
 
 	platform := deploy.GetCurrentPlatform()
 
-	binPath, err := lu.binaryMgr.GetBinPathWithVariant(lu.config.ToVersion, variant, platform)
+	var binPath string
+	if lu.config.BinaryBundle != "" {
+		binPath, err = lu.binaryMgr.InstallLocalBundle(lu.config.BinaryBundle, lu.config.ToVersion, platform)
+	} else {
+		binPath, err = lu.binaryMgr.GetBinPathWithVariant(lu.config.ToVersion, variant, platform)
+	}
 	if err != nil {
 		fmt.Println("✗")
 		return fmt.Errorf("failed to get binaries: %w", err)
@@ -589,7 +594,13 @@ func (lu *LocalUpgrader) setupVersionDirectories(_ context.Context) error {
 	platform := deploy.GetCurrentPlatform()
 
 	// Download binaries (this caches them)
-	binPath, err := lu.binaryMgr.GetBinPathWithVariant(lu.config.ToVersion, lu.config.TargetVariant, platform)
+	var binPath string
+	var err error
+	if lu.config.BinaryBundle != "" {
+		binPath, err = lu.binaryMgr.InstallLocalBundle(lu.config.BinaryBundle, lu.config.ToVersion, platform)
+	} else {
+		binPath, err = lu.binaryMgr.GetBinPathWithVariant(lu.config.ToVersion, lu.config.TargetVariant, platform)
+	}
 	if err != nil {
 		return fmt.Errorf("failed to download binaries: %w", err)
 	}

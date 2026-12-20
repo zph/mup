@@ -24,6 +24,7 @@ type Deployer struct {
 	executors         map[string]executor.Executor // host -> executor
 	metaDir           string                       // cluster metadata directory
 	isLocal           bool                         // local vs remote deployment
+	binaryBundle      string                       // Optional local custom MongoDB binary bundle (.tgz/.tar.gz/.zip or dir)
 	binPath           string                       // Path to MongoDB binaries (from binary manager)
 	templateMgr       *template.Manager            // Template manager for config generation
 	supervisorMgr     *supervisor.Manager          // Supervisor manager for process management
@@ -70,6 +71,7 @@ type DeployConfig struct {
 	ClusterName       string
 	Version           string
 	Variant           Variant // MongoDB variant
+	BinaryBundle      string  // Optional local custom MongoDB binary bundle (.tgz/.tar.gz/.zip or dir)
 	TopologyFile      string
 	SkipConfirm       bool
 	DisableMonitoring bool // Disable monitoring deployment
@@ -188,6 +190,7 @@ func NewDeployer(cfg DeployConfig) (*Deployer, error) {
 		clusterName:       cfg.ClusterName,
 		version:           cfg.Version,
 		variant:           cfg.Variant,
+		binaryBundle:      cfg.BinaryBundle,
 		topology:          topo,
 		executors:         executors,
 		metaDir:           metaDir,

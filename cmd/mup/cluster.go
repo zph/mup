@@ -26,6 +26,7 @@ import (
 var (
 	clusterDeployVersion          string
 	clusterDeployVariant          string
+	clusterDeployBinaryBundle     string
 	clusterDeployYes              bool
 	clusterDeployTimeout          time.Duration
 	clusterDeployNoMonitoring     bool
@@ -43,6 +44,7 @@ var (
 	// Upgrade command flags [UPG-013]
 	clusterUpgradeToVersion         string
 	clusterUpgradeVariant           string
+	clusterUpgradeBinaryBundle      string
 	clusterUpgradeFCV               bool
 	clusterUpgradeParallelShards    bool
 	clusterUpgradePromptLevel       string
@@ -102,6 +104,9 @@ Examples:
   # Deploy with Percona Server for MongoDB
   mup cluster deploy my-rs replica-set.yaml --variant percona --version 8.0.12-4
 
+  # Deploy with a custom MongoDB binary bundle (.tgz/.tar.gz/.zip or directory)
+  mup cluster deploy my-custom sharded.yaml --version 8.0 --binary-bundle /path/to/mongodb-custom.tgz
+
   # Resume a failed deployment; completed operations are skipped
   mup cluster resume my-rs
   mup state logs my-rs
@@ -143,9 +148,22 @@ Examples:
 			return fmt.Errorf("failed to create binary manager: %w", err)
 		}
 		platform := deploy.GetCurrentPlatform()
-		binPath, err := bm.GetBinPathWithVariant(clusterDeployVersion, variant, platform)
-		if err != nil {
-			return fmt.Errorf("failed to determine binary path: %w", err)
+		var binPath string
+		var resolvedBundle string
+		if clusterDeployBinaryBundle != "" {
+			resolvedBundle, err = filepath.Abs(clusterDeployBinaryBundle)
+			if err != nil {
+				return fmt.Errorf("failed to resolve --binary-bundle path: %w", err)
+			}
+			binPath, err = bm.InstallLocalBundle(resolvedBundle, clusterDeployVersion, platform)
+			if err != nil {
+				return fmt.Errorf("failed to install custom binary bundle: %w", err)
+			}
+		} else {
+			binPath, err = bm.GetBinPathWithVariant(clusterDeployVersion, variant, platform)
+			if err != nil {
+				return fmt.Errorf("failed to determine binary path: %w", err)
+			}
 		}
 
 		// REQ-SIM-027: Display simulation mode indicator
@@ -189,15 +207,16 @@ Examples:
 
 		// Create deploy planner
 		plannerConfig := &deploy.PlannerConfig{
-			ClusterName: clusterName,
-			Version:     clusterDeployVersion,
-			Variant:     variant,
-			Topology:    topo,
-			Executors:   executors,
-			MetaDir:     clusterDir,
-			IsLocal:     isLocal,
-			BinPath:     binPath,
-			DryRun:      clusterDeployPlanOnly,
+			ClusterName:  clusterName,
+			Version:      clusterDeployVersion,
+			Variant:      variant,
+			BinaryBundle: resolvedBundle,
+			Topology:     topo,
+			Executors:    executors,
+			MetaDir:      clusterDir,
+			IsLocal:      isLocal,
+			BinPath:      binPath,
+			DryRun:       clusterDeployPlanOnly,
 		}
 
 		planner, err := deploy.NewDeployPlanner(plannerConfig)
@@ -881,6 +900,7 @@ func init() {
 	// Deploy command flags
 	clusterDeployCmd.Flags().StringVarP(&clusterDeployVersion, "version", "v", "7.0", "MongoDB version to deploy")
 	clusterDeployCmd.Flags().StringVar(&clusterDeployVariant, "variant", "mongo", "MongoDB variant: 'mongo' (official) or 'percona' (Percona Server for MongoDB)")
+	clusterDeployCmd.Flags().StringVar(&clusterDeployBinaryBundle, "binary-bundle", "", "Local custom MongoDB binary bundle (.tgz/.tar.gz/.zip archive, extracted root dir, or bin dir)")
 	clusterDeployCmd.Flags().BoolVar(&clusterDeployYes, "yes", false, "Skip confirmation prompts")
 	clusterDeployCmd.Flags().DurationVarP(&clusterDeployTimeout, "timeout", "t", 30*time.Minute, "Deployment timeout")
 	clusterDeployCmd.Flags().BoolVar(&clusterDeployNoMonitoring, "no-monitoring", false, "Disable monitoring deployment (Victoria Metrics, Grafana, exporters)")
@@ -920,6 +940,7 @@ func init() {
 	// Upgrade command flags [UPG-013]
 	clusterUpgradeCmd.Flags().StringVar(&clusterUpgradeToVersion, "to-version", "", "Target MongoDB version (required)")
 	clusterUpgradeCmd.Flags().StringVar(&clusterUpgradeVariant, "variant", "", "Target variant (default: current cluster variant)")
+	clusterUpgradeCmd.Flags().StringVar(&clusterUpgradeBinaryBundle, "binary-bundle", "", "Local custom MongoDB binary bundle (.tgz/.tar.gz/.zip archive, extracted root dir, or bin dir)")
 	clusterUpgradeCmd.Flags().BoolVar(&clusterUpgradeFCV, "upgrade-fcv", false, "Upgrade Feature Compatibility Version after binary upgrade")
 	clusterUpgradeCmd.Flags().BoolVar(&clusterUpgradeParallelShards, "parallel-shards", false, "Upgrade shards in parallel (default: sequential)")
 	clusterUpgradeCmd.Flags().StringVar(&clusterUpgradePromptLevel, "prompt-level", "phase", "Prompting granularity: none, phase, node, critical")
@@ -975,11 +996,19 @@ func createUpgradeConfig(clusterName, metaDir string, clusterMeta *meta.ClusterM
 		variant, _ = deploy.ParseVariant(clusterMeta.Variant)
 	}
 
+	resolvedBundle := clusterUpgradeBinaryBundle
+	if resolvedBundle != "" {
+		if abs, err := filepath.Abs(resolvedBundle); err == nil {
+			resolvedBundle = abs
+		}
+	}
+
 	return upgrade.UpgradeConfig{
 		ClusterName:    clusterName,
 		FromVersion:    clusterMeta.Version,
 		ToVersion:      clusterUpgradeToVersion,
 		TargetVariant:  variant,
+		BinaryBundle:   resolvedBundle,
 		UpgradeFCV:     clusterUpgradeFCV,
 		ParallelShards: clusterUpgradeParallelShards,
 		PromptLevel:    promptLevel,

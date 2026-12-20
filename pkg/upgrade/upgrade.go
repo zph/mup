@@ -55,6 +55,7 @@ type UpgradeConfig struct {
 	FromVersion    string // Auto-detected from metadata
 	ToVersion      string
 	TargetVariant  deploy.Variant // From deploy.Variant
+	BinaryBundle   string         // Optional local custom MongoDB binary bundle (.tgz/.tar.gz/.zip or dir)
 	UpgradeFCV     bool           // Whether to upgrade FCV after binary upgrade
 	ParallelShards bool           // Whether to upgrade shards in parallel
 	PromptLevel    PromptLevel

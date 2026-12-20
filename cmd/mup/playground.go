@@ -43,6 +43,7 @@ mongod_servers:
 
 var (
 	playgroundMongoVersion string
+	playgroundBinaryBundle string
 	playgroundTimeout      time.Duration
 	playgroundYes          bool
 )
@@ -107,6 +108,7 @@ The cluster runs on your local machine as a 3-node replica set.`,
 		cfg := deploy.DeployConfig{
 			ClusterName:  playgroundClusterName,
 			Version:      playgroundMongoVersion,
+			BinaryBundle: playgroundBinaryBundle,
 			TopologyFile: topologyFile,
 			SkipConfirm:  true,
 		}
@@ -346,6 +348,7 @@ func init() {
 
 	// Flags
 	playgroundStartCmd.Flags().StringVarP(&playgroundMongoVersion, "version", "v", "7.0", "MongoDB version to use")
+	playgroundStartCmd.Flags().StringVar(&playgroundBinaryBundle, "binary-bundle", "", "Local custom MongoDB binary bundle (.tgz/.tar.gz/.zip archive, extracted root dir, or bin dir)")
 	playgroundCmd.PersistentFlags().DurationVarP(&playgroundTimeout, "timeout", "t", 5*time.Minute, "Operation timeout")
 	playgroundStopCmd.Flags().BoolVarP(&playgroundYes, "yes", "y", false, "Skip confirmation prompt")
 	playgroundDestroyCmd.Flags().BoolVarP(&playgroundYes, "yes", "y", false, "Skip confirmation prompt")
