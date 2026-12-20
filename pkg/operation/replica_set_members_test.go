@@ -65,3 +65,29 @@ func TestReplicaSetMemberDocs(t *testing.T) {
 		require.Error(t, err)
 	})
 }
+
+// LOCAL-061: multi-member replica sets without explicit priorities bias member 0.
+func TestApplyDefaultPrimaryBias(t *testing.T) {
+	t.Run("biases member 0 when no priorities configured", func(t *testing.T) {
+		docs := []bson.M{{"_id": 0, "host": memberA}, {"_id": 1, "host": memberB}}
+		applyDefaultPrimaryBias(docs)
+		assert.Equal(t, 2.0, docs[0][memberOptPriority])
+		_, hasSecond := docs[1][memberOptPriority]
+		assert.False(t, hasSecond)
+	})
+
+	t.Run("preserves user priorities when any member sets one", func(t *testing.T) {
+		docs := []bson.M{{"_id": 0, "host": memberA}, {"_id": 1, "host": memberB, "priority": 5.0}}
+		applyDefaultPrimaryBias(docs)
+		_, hasFirst := docs[0][memberOptPriority]
+		assert.False(t, hasFirst)
+		assert.Equal(t, 5.0, docs[1][memberOptPriority])
+	})
+
+	t.Run("no-op for single-member set", func(t *testing.T) {
+		docs := []bson.M{{"_id": 0, "host": memberA}}
+		applyDefaultPrimaryBias(docs)
+		_, hasFirst := docs[0][memberOptPriority]
+		assert.False(t, hasFirst)
+	})
+}

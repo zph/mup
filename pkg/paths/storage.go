@@ -16,6 +16,8 @@ const (
 	clustersDirName = "clusters"
 	packagesDirName = "packages"
 	binCacheDirName = "bin"
+	cacheDirName    = "cache"
+	templatesDir    = "templates"
 )
 
 // StorageDir returns mup's storage root: $MUP_STORAGE_DIR when set, otherwise
@@ -57,6 +59,16 @@ func PackagesDir() (string, error) {
 // BinCacheDir returns the cache directory for helper binaries such as supervisord.
 func BinCacheDir() (string, error) {
 	return storageSubdir(binCacheDirName)
+}
+
+// TemplateCacheDir returns the directory holding cached initialized cluster data templates.
+// LOCAL-062
+func TemplateCacheDir() (string, error) {
+	storage, err := StorageDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(storage, cacheDirName, templatesDir), nil
 }
 
 func storageSubdir(name string) (string, error) {

@@ -3,6 +3,7 @@ package operation
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,10 +17,14 @@ func TestWaitForMembersReachable(t *testing.T) {
 	hosts := []string{"127.0.0.1:1", "127.0.0.1:2", "127.0.0.1:3"}
 
 	t.Run("waits for a slow member", func(t *testing.T) {
+		var mu sync.Mutex
 		attempts := map[string]int{}
 		probe := func(_ context.Context, host string) error {
+			mu.Lock()
 			attempts[host]++
-			if host == "127.0.0.1:3" && attempts[host] < 4 {
+			n := attempts[host]
+			mu.Unlock()
+			if host == "127.0.0.1:3" && n < 4 {
 				return errors.New("connection refused")
 			}
 			return nil

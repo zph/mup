@@ -144,7 +144,7 @@ func (d *Deployer) GenerateMongodConfig(node topology.MongodNode) error {
 			Engine: "wiredTiger",
 			WiredTiger: &template.WiredTigerConfig{
 				EngineConfig: template.WiredTigerEngineConfig{
-					CacheSizeGB: 1.0,
+					CacheSizeGB: 0.25, // LOCAL-060
 				},
 			},
 		},
@@ -163,6 +163,7 @@ func (d *Deployer) GenerateMongodConfig(node topology.MongodNode) error {
 	if node.ReplicaSet != "" {
 		data.Replication = &template.ReplicationConfig{
 			ReplSetName:               node.ReplicaSet,
+			OplogSizeMB:               64, // LOCAL-060
 			EnableMajorityReadConcern: true,
 		}
 	}
@@ -280,7 +281,7 @@ func (d *Deployer) GenerateConfigServerConfig(node topology.ConfigNode) error {
 			Engine: "wiredTiger",
 			WiredTiger: &template.WiredTigerConfig{
 				EngineConfig: template.WiredTigerEngineConfig{
-					CacheSizeGB: 1.0,
+					CacheSizeGB: 0.25, // LOCAL-060
 				},
 			},
 		},
@@ -295,6 +296,7 @@ func (d *Deployer) GenerateConfigServerConfig(node topology.ConfigNode) error {
 		},
 		Replication: &template.ReplicationConfig{
 			ReplSetName:               node.ReplicaSet,
+			OplogSizeMB:               64, // LOCAL-060
 			EnableMajorityReadConcern: true,
 		},
 		Sharding: &template.ShardingConfig{
@@ -490,40 +492,14 @@ func (d *Deployer) setupVersionBinaries(versionDir string) error {
 			continue
 		}
 
-		// Copy file
-		if err := copyFile(srcPath, dstPath); err != nil {
-			return fmt.Errorf("failed to copy %s: %w", binary, err)
-		}
-
-		// Make executable
-		if err := os.Chmod(dstPath, 0755); err != nil {
-			return fmt.Errorf("failed to make %s executable: %w", binary, err)
+		// LOCAL-057: symlink from the immutable local package cache.
+		if err := os.Symlink(srcPath, dstPath); err != nil {
+			return fmt.Errorf("failed to symlink %s -> %s: %w", dstPath, srcPath, err)
 		}
 	}
 
-	fmt.Printf("  Copied binaries to %s\n", binDir)
+	fmt.Printf("  Linked binaries in %s\n", binDir)
 	return nil
-}
-
-// copyFile copies a file from src to dst
-func copyFile(src, dst string) error {
-	sourceFile, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer sourceFile.Close()
-
-	destFile, err := os.Create(dst)
-	if err != nil {
-		return err
-	}
-	defer destFile.Close()
-
-	if _, err := destFile.ReadFrom(sourceFile); err != nil {
-		return err
-	}
-
-	return destFile.Sync()
 }
 
 // createVersionSymlinks creates current and previous symlinks

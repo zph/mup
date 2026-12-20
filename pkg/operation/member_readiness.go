@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"go.mongodb.org/mongo-driver/bson"
@@ -16,8 +17,8 @@ const (
 	// every member to accept connections. A mongod can take well over the
 	// few seconds a fixed sleep allows, especially on a loaded machine.
 	memberReadyTimeout = 3 * time.Minute
-	memberReadyPoll    = time.Second
-	memberProbeTimeout = 5 * time.Second
+	memberReadyPoll    = 50 * time.Millisecond // LOCAL-053, LOCAL-061
+	memberProbeTimeout = 1 * time.Second       // LOCAL-061
 )
 
 // memberProbe checks that one member accepts connections and answers a command.
@@ -33,11 +34,23 @@ func waitForMembersReachable(ctx context.Context, hosts []string, probe memberPr
 	lastErrors := make(map[string]error)
 
 	for {
+		// LOCAL-061: probe all pending members concurrently.
+		errs := make([]error, len(pending))
+		var wg sync.WaitGroup
+		for i, host := range pending {
+			wg.Add(1)
+			go func(idx int, h string) {
+				defer wg.Done()
+				errs[idx] = probe(ctx, h)
+			}(i, host)
+		}
+		wg.Wait()
+
 		var stillPending []string
-		for _, host := range pending {
-			if err := probe(ctx, host); err != nil {
+		for i, host := range pending {
+			if errs[i] != nil {
 				stillPending = append(stillPending, host)
-				lastErrors[host] = err
+				lastErrors[host] = errs[i]
 			}
 		}
 		pending = stillPending

@@ -135,3 +135,25 @@ func TestApply_FailureReturnsState(t *testing.T) {
 	assert.NotEmpty(t, failed.StateID)
 	assert.Equal(t, "deploy", failed.CurrentPhase)
 }
+
+// LOCAL-059: consecutive Parallel operations of different types form distinct
+// parallel groups so a barrier separates stages (e.g. init_replica_set -> start_process -> add_shard).
+func TestGroupOperationsByParallelization_BarriersBetweenTypes(t *testing.T) {
+	a := &DefaultApplier{}
+	ops := []plan.PlannedOperation{
+		{ID: "1", Type: plan.OpInitReplicaSet, Parallel: true},
+		{ID: "2", Type: plan.OpInitReplicaSet, Parallel: true},
+		{ID: "3", Type: plan.OpStartProcess, Parallel: true},
+		{ID: "4", Type: plan.OpStartProcess, Parallel: true},
+		{ID: "5", Type: plan.OpAddShard, Parallel: true},
+		{ID: "6", Type: plan.OpAddShard, Parallel: true},
+	}
+	groups := a.groupOperationsByParallelization(ops)
+	require.Len(t, groups, 3)
+	assert.Equal(t, plan.OpInitReplicaSet, groups[0][0].Type)
+	assert.Len(t, groups[0], 2)
+	assert.Equal(t, plan.OpStartProcess, groups[1][0].Type)
+	assert.Len(t, groups[1], 2)
+	assert.Equal(t, plan.OpAddShard, groups[2][0].Type)
+	assert.Len(t, groups[2], 2)
+}

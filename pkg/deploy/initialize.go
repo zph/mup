@@ -37,10 +37,6 @@ func (d *Deployer) initialize(ctx context.Context) error {
 
 	// Step 3: For sharded clusters, configure and start mongos AFTER config servers are initialized
 	if d.topology.GetTopologyType() == "sharded" {
-		// Wait for config RS to stabilize before starting mongos
-		fmt.Println("Waiting for config server replica set to stabilize...")
-		time.Sleep(5 * time.Second)
-
 		// Generate mongos configs now that config servers are initialized
 		if err := d.generateMongosConfigs(ctx); err != nil {
 			return fmt.Errorf("failed to generate mongos configs: %w", err)
@@ -72,7 +68,7 @@ func (d *Deployer) waitForProcesses(ctx context.Context) error {
 	fmt.Println("Waiting for MongoDB processes to be ready...")
 
 	maxWait := 2 * time.Minute
-	pollInterval := 2 * time.Second
+	pollInterval := 200 * time.Millisecond // LOCAL-053
 	deadline := time.Now().Add(maxWait)
 
 	// Wait for config servers
@@ -322,11 +318,16 @@ func (d *Deployer) initializeReplicaSet(ctx context.Context, rsName string, memb
 	}
 
 	// Initialize replica set using replSetInitiate command
+	// LOCAL-058: fast local election/heartbeat settings
 	cmd := bson.D{
 		{Key: "replSetInitiate", Value: bson.M{
 			"_id":     rsName,
 			"version": 1,
 			"members": memberDocs,
+			"settings": bson.M{
+				"electionTimeoutMillis": 500,
+				"heartbeatTimeoutSecs":  2,
+			},
 		}},
 	}
 
@@ -359,11 +360,8 @@ func (d *Deployer) initializeReplicaSet(ctx context.Context, rsName string, memb
 	waitCtx, waitCancel := context.WithTimeout(ctx, 120*time.Second)
 	defer waitCancel()
 
-	maxRetries := 60
-	retryInterval := 2 * time.Second
-
-	// First, wait a bit for replSetInitiate to propagate
-	time.Sleep(3 * time.Second)
+	maxRetries := 600
+	retryInterval := 200 * time.Millisecond // LOCAL-053
 
 	for i := 0; i < maxRetries; i++ {
 		// Check if context is cancelled
@@ -371,11 +369,12 @@ func (d *Deployer) initializeReplicaSet(ctx context.Context, rsName string, memb
 			return fmt.Errorf("context cancelled while waiting for primary: %w", waitCtx.Err())
 		}
 
-		// Wait before checking
-		select {
-		case <-waitCtx.Done():
-			return fmt.Errorf("timeout waiting for primary election in replica set %s", rsName)
-		case <-time.After(retryInterval):
+		if i > 0 {
+			select {
+			case <-waitCtx.Done():
+				return fmt.Errorf("timeout waiting for primary election in replica set %s", rsName)
+			case <-time.After(retryInterval):
+			}
 		}
 
 		// Try to connect directly to first host to check status
@@ -436,9 +435,6 @@ func (d *Deployer) initializeReplicaSet(ctx context.Context, rsName string, memb
 
 			// Only proceed if we have a primary, all members are valid, and all data members are ready
 			if hasPrimary && allValid && allReady {
-				// Wait a bit more for topology to stabilize
-				time.Sleep(3 * time.Second)
-
 				// Now verify that we can actually connect using the replica set connection string
 				// This ensures the replica set topology is ready (not RSGhost)
 				var hosts []string
@@ -471,11 +467,11 @@ func (d *Deployer) initializeReplicaSet(ctx context.Context, rsName string, memb
 
 					// Wait before retrying (longer wait for later attempts)
 					if verifyAttempt < 4 {
-						waitTime := 2 * time.Second
-						if verifyAttempt >= 2 {
-							waitTime = 3 * time.Second
+						select {
+						case <-waitCtx.Done():
+							return fmt.Errorf("timeout waiting for primary election in replica set %s", rsName)
+						case <-time.After(250 * time.Millisecond):
 						}
-						time.Sleep(waitTime)
 					}
 				}
 
@@ -639,15 +635,16 @@ func (d *Deployer) startMongosProcesses(_ context.Context) error {
 		}
 	}
 
-	// Start mongos processes via supervisor
+	// Start mongos processes via supervisor in parallel
+	mongosPrograms := make([]string, 0, len(d.topology.Mongos))
 	for _, node := range d.topology.Mongos {
 		programName := naming.GetProgramName("mongos", node.Port)
 		fmt.Printf("  Starting mongos %s:%d via supervisor (program: %s)\n",
 			node.Host, node.Port, programName)
-		if err := d.supervisorMgr.StartProcess(programName); err != nil {
-			return fmt.Errorf("failed to start mongos %s:%d: %w",
-				node.Host, node.Port, err)
-		}
+		mongosPrograms = append(mongosPrograms, programName)
+	}
+	if err := d.supervisorMgr.StartProcesses(mongosPrograms); err != nil {
+		return fmt.Errorf("failed to start mongos processes: %w", err)
 	}
 
 	return nil
@@ -664,7 +661,7 @@ func (d *Deployer) waitForMongosProcesses(ctx context.Context) error {
 
 	// Give mongos more time - it needs to connect to config servers which may take a while
 	maxWait := 3 * time.Minute
-	pollInterval := 2 * time.Second
+	pollInterval := 200 * time.Millisecond // LOCAL-053
 	deadline := time.Now().Add(maxWait)
 
 	// First, wait for ports to be listening
@@ -719,7 +716,7 @@ func (d *Deployer) waitForMongosHealth(ctx context.Context, host string, port in
 		select {
 		case <-ctx.Done():
 			return fmt.Errorf("context cancelled while waiting for mongos health")
-		case <-time.After(2 * time.Second):
+		case <-time.After(200 * time.Millisecond): // LOCAL-053
 		}
 	}
 

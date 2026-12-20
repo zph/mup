@@ -96,6 +96,51 @@ func TestConfigGenerator_DataDirectoryPath(t *testing.T) {
 	}
 }
 
+// LOCAL-051: MongoDB supervisor programs use startsecs = 1 across all config
+// generation paths so startup does not stall 5 seconds per process.
+func TestConfigGenerator_StartSecs(t *testing.T) {
+	tmpDir := t.TempDir()
+	versionDir := filepath.Join(tmpDir, "cluster", "v8.0")
+	binPath := filepath.Join(versionDir, "bin")
+	if err := os.MkdirAll(binPath, 0755); err != nil {
+		t.Fatalf("mkdir bin: %v", err)
+	}
+
+	topo := &topology.Topology{
+		ConfigSvr: []topology.ConfigNode{{Host: "localhost", Port: 32000, ReplicaSet: "cfg"}},
+		Mongod:    []topology.MongodNode{{Host: "localhost", Port: 30000, ReplicaSet: "rs0"}},
+		Mongos:    []topology.MongosNode{{Host: "localhost", Port: 31000}},
+	}
+
+	gen := NewConfigGenerator(versionDir, "fast-cluster", topo, "8.0", binPath)
+	if err := gen.GenerateAll(); err != nil {
+		t.Fatalf("GenerateAll: %v", err)
+	}
+	if err := gen.GenerateUnifiedConfig(); err != nil {
+		t.Fatalf("GenerateUnifiedConfig: %v", err)
+	}
+
+	files := []string{
+		filepath.Join(versionDir, "config-32000", "supervisor.conf"),
+		filepath.Join(versionDir, "mongod-30000", "supervisor.conf"),
+		filepath.Join(versionDir, "mongos-31000", "supervisor.conf"),
+		filepath.Join(versionDir, "supervisor.ini"),
+	}
+	for _, path := range files {
+		content, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		cfg := string(content)
+		if !strings.Contains(cfg, "startsecs = 1") {
+			t.Errorf("%s: expected startsecs = 1\n%s", path, cfg)
+		}
+		if strings.Contains(cfg, "startsecs = 5") {
+			t.Errorf("%s: unexpected startsecs = 5\n%s", path, cfg)
+		}
+	}
+}
+
 func TestConfigGenerator_UniqueHTTPPort(t *testing.T) {
 	// Create temp directory for test
 	tmpDir, err := os.MkdirTemp("", "mup-supervisor-test-*")

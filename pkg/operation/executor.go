@@ -87,6 +87,7 @@ func NewExecutorWithStorage(executors map[string]executor.Executor, storageDir s
 	e.RegisterHandler(plan.OpSaveMetadata, saveMetadataHandler)
 	e.RegisterHandler(plan.OpStopProcess, &StopProcessHandler{})
 	e.RegisterHandler(plan.OpGenerateSupervisorCfg, &GenerateSupervisorConfigHandler{})
+	e.RegisterHandler(plan.OpRestoreData, &RestoreDataHandler{})
 
 	return e
 }

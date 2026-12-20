@@ -173,7 +173,10 @@ func (a *DefaultApplier) groupOperationsByParallelization(operations []plan.Plan
 	currentGroup := make([]plan.PlannedOperation, 0)
 
 	for _, op := range operations {
-		if op.Parallel && len(currentGroup) > 0 && currentGroup[0].Parallel {
+		// LOCAL-059: only batch consecutive Parallel operations of the same type so
+		// distinct stages (e.g. init_replica_set -> start_process(mongos) -> add_shard)
+		// keep a barrier between them.
+		if op.Parallel && len(currentGroup) > 0 && currentGroup[0].Parallel && op.Type == currentGroup[0].Type {
 			// Add to current parallel group
 			currentGroup = append(currentGroup, op)
 		} else {

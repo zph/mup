@@ -112,6 +112,12 @@ func TestGenerateConfig_RendersTopologyRuntimeConfig(t *testing.T) {
 	replication, ok := shard["replication"].(map[string]any)
 	require.True(t, ok)
 	assert.Equal(t, "shard1", replication["replSetName"])
+	// LOCAL-060: lean local oplog and cache defaults
+	assert.Equal(t, 64, replication["oplogSizeMB"])
+	storage := shard["storage"].(map[string]any)
+	wt := storage["wiredTiger"].(map[string]any)
+	engineCfg := wt["engineConfig"].(map[string]any)
+	assert.Equal(t, 0.25, engineCfg["cacheSizeGB"])
 }
 
 // LOCAL-046: runtime_config that went through a JSON plan file still renders.

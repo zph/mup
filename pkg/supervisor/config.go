@@ -5,10 +5,7 @@ import (
 	"hash/fnv"
 	"os"
 	"path/filepath"
-	"runtime"
 	"text/template"
-
-	"github.com/zph/mup/pkg/paths"
 
 	"github.com/zph/mup/pkg/naming"
 	"github.com/zph/mup/pkg/topology"
@@ -144,7 +141,7 @@ func (g *ConfigGenerator) writeMongodProgram(file *os.File, host string, port in
 	fmt.Fprintf(file, "directory = %s\n", dataDir)
 	fmt.Fprintf(file, "autostart = false\n")
 	fmt.Fprintf(file, "autorestart = unexpected\n")
-	fmt.Fprintf(file, "startsecs = 5\n")
+	fmt.Fprintf(file, "startsecs = 1\n") // LOCAL-051
 	fmt.Fprintf(file, "startretries = 3\n")
 	fmt.Fprintf(file, "stdout_logfile = %s\n", logFile)
 	fmt.Fprintf(file, "stderr_logfile = %s\n", logFile)
@@ -174,7 +171,7 @@ func (g *ConfigGenerator) writeMongosProgram(file *os.File, _ string, port int) 
 	fmt.Fprintf(file, "command = %s --config %s\n", mongosPath, configPath)
 	fmt.Fprintf(file, "autostart = false\n")
 	fmt.Fprintf(file, "autorestart = unexpected\n")
-	fmt.Fprintf(file, "startsecs = 5\n")
+	fmt.Fprintf(file, "startsecs = 1\n") // LOCAL-051
 	fmt.Fprintf(file, "startretries = 3\n")
 	fmt.Fprintf(file, "stdout_logfile = %s\n", logFile)
 	fmt.Fprintf(file, "stderr_logfile = %s\n", logFile)
@@ -260,7 +257,7 @@ func (g *ConfigGenerator) generateNodeSupervisorConf(nodeType, host string, port
 	fmt.Fprintf(file, "directory = %s\n", dataDir)
 	fmt.Fprintf(file, "autostart = false\n")
 	fmt.Fprintf(file, "autorestart = unexpected\n")
-	fmt.Fprintf(file, "startsecs = 5\n")
+	fmt.Fprintf(file, "startsecs = 1\n") // LOCAL-051
 	fmt.Fprintf(file, "startretries = 3\n")
 	fmt.Fprintf(file, "stdout_logfile = %s\n", logFile)
 	fmt.Fprintf(file, "stderr_logfile = %s\n", logFile)
@@ -302,7 +299,7 @@ func (g *ConfigGenerator) generateMongosNodeSupervisorConf(_ string, port int) e
 	fmt.Fprintf(file, "command = %s --config %s\n", mongosPath, configPath)
 	fmt.Fprintf(file, "autostart = false\n")
 	fmt.Fprintf(file, "autorestart = unexpected\n")
-	fmt.Fprintf(file, "startsecs = 5\n")
+	fmt.Fprintf(file, "startsecs = 1\n") // LOCAL-051
 	fmt.Fprintf(file, "startretries = 3\n")
 	fmt.Fprintf(file, "stdout_logfile = %s\n", logFile)
 	fmt.Fprintf(file, "stderr_logfile = %s\n", logFile)
@@ -536,7 +533,7 @@ command = {{.BinPath}} --config {{.ConfigPath}}
 directory = {{.DataDir}}
 autostart = false
 autorestart = unexpected
-startsecs = 5
+startsecs = 1
 startretries = 3
 stdout_logfile = {{.LogFile}}
 stderr_logfile = {{.LogFile}}
@@ -552,7 +549,7 @@ const mongosProgramTemplate = `[program:{{.Name}}]
 command = {{.BinPath}} --config {{.ConfigPath}}
 autostart = false
 autorestart = unexpected
-startsecs = 5
+startsecs = 1
 startretries = 3
 stdout_logfile = {{.LogFile}}
 stderr_logfile = {{.LogFile}}
@@ -565,14 +562,12 @@ environment = HOME="{{.HomeDir}}",USER="{{.User}}"
 
 // GenerateWrapperScripts generates convenience start/stop scripts in per-process directories
 // and a supervisorctl wrapper in the cluster's main bin directory
+// LOCAL-056: wrapper scripts invoke the embedded mup _supervisor subcommand.
 func (g *ConfigGenerator) GenerateWrapperScripts() error {
-	// Get supervisor binary path
-	binCacheDir, err := paths.BinCacheDir()
+	supervisorBin, err := ResolveMupBinary()
 	if err != nil {
 		return err
 	}
-	supervisorBin := filepath.Join(binCacheDir, "supervisor", "v1.0.0",
-		fmt.Sprintf("%s-%s", runtime.GOOS, runtime.GOARCH), "supervisord")
 
 	configPath := filepath.Join(g.clusterDir, "supervisor.ini")
 	httpPort := g.getSupervisorHTTPPort()
@@ -656,13 +651,18 @@ if [ -f "$SUPERVISOR_PID" ] && kill -0 $(cat "$SUPERVISOR_PID" 2>/dev/null) 2>/d
     echo "Supervisor already running"
 else
     echo "Starting supervisor daemon..."
-    "$SUPERVISOR_BIN" -c "$SUPERVISOR_CONFIG"
-    sleep 1
+    "$SUPERVISOR_BIN" _supervisor serve -c "$SUPERVISOR_CONFIG" >/dev/null 2>&1 &
+    for _ in $(seq 1 100); do
+        if "$SUPERVISOR_BIN" _supervisor ctl -c "$SUPERVISOR_CONFIG" -s "$SERVER_URL" status >/dev/null 2>&1; then
+            break
+        fi
+        sleep 0.05
+    done
 fi
 
 echo "Starting %s..."
-"$SUPERVISOR_BIN" ctl -c "$SUPERVISOR_CONFIG" -s "$SERVER_URL" start %s
-"$SUPERVISOR_BIN" ctl -c "$SUPERVISOR_CONFIG" -s "$SERVER_URL" status %s
+"$SUPERVISOR_BIN" _supervisor ctl -c "$SUPERVISOR_CONFIG" -s "$SERVER_URL" start %s
+"$SUPERVISOR_BIN" _supervisor ctl -c "$SUPERVISOR_CONFIG" -s "$SERVER_URL" status %s
 `, programName, supervisorBin, configPath, pidFile, serverURL, programName, programName, programName)
 
 	startPath := filepath.Join(binDir, "start")
@@ -680,8 +680,8 @@ SUPERVISOR_CONFIG="%s"
 SERVER_URL="%s"
 
 echo "Stopping %s..."
-"$SUPERVISOR_BIN" ctl -c "$SUPERVISOR_CONFIG" -s "$SERVER_URL" stop %s
-"$SUPERVISOR_BIN" ctl -c "$SUPERVISOR_CONFIG" -s "$SERVER_URL" status %s
+"$SUPERVISOR_BIN" _supervisor ctl -c "$SUPERVISOR_CONFIG" -s "$SERVER_URL" stop %s
+"$SUPERVISOR_BIN" _supervisor ctl -c "$SUPERVISOR_CONFIG" -s "$SERVER_URL" status %s
 `, programName, supervisorBin, configPath, serverURL, programName, programName, programName)
 
 	stopPath := filepath.Join(binDir, "stop")
@@ -696,7 +696,7 @@ SUPERVISOR_BIN="%s"
 SUPERVISOR_CONFIG="%s"
 SERVER_URL="%s"
 
-"$SUPERVISOR_BIN" ctl -c "$SUPERVISOR_CONFIG" -s "$SERVER_URL" status %s
+"$SUPERVISOR_BIN" _supervisor ctl -c "$SUPERVISOR_CONFIG" -s "$SERVER_URL" status %s
 `, programName, supervisorBin, configPath, serverURL, programName)
 
 	statusPath := filepath.Join(binDir, "status")
@@ -720,7 +720,7 @@ SUPERVISOR_CONFIG="%s"
 SERVER_URL="%s"
 
 # Pass all arguments to supervisorctl
-exec "$SUPERVISOR_BIN" ctl -c "$SUPERVISOR_CONFIG" -s "$SERVER_URL" "$@"
+exec "$SUPERVISOR_BIN" _supervisor ctl -c "$SUPERVISOR_CONFIG" -s "$SERVER_URL" "$@"
 `, g.clusterName, supervisorBin, configPath, serverURL)
 
 	supervisorctlPath := filepath.Join(binDir, "supervisorctl")

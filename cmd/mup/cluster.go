@@ -33,6 +33,7 @@ var (
 	clusterDeployPlanOnly         bool
 	clusterDeployAutoApprove      bool
 	clusterDeployPlanFile         string
+	clusterDeployCacheTemplate    bool
 	clusterDeploySimulate         bool   // REQ-SIM-001: Simulation mode flag
 	clusterDeploySimulateScenario string // REQ-SIM-041: Scenario file path
 	clusterDeploySimulateVerbose  bool   // REQ-SIM-049: Verbose simulation output
@@ -207,16 +208,17 @@ Examples:
 
 		// Create deploy planner
 		plannerConfig := &deploy.PlannerConfig{
-			ClusterName:  clusterName,
-			Version:      clusterDeployVersion,
-			Variant:      variant,
-			BinaryBundle: resolvedBundle,
-			Topology:     topo,
-			Executors:    executors,
-			MetaDir:      clusterDir,
-			IsLocal:      isLocal,
-			BinPath:      binPath,
-			DryRun:       clusterDeployPlanOnly,
+			ClusterName:   clusterName,
+			Version:       clusterDeployVersion,
+			Variant:       variant,
+			BinaryBundle:  resolvedBundle,
+			Topology:      topo,
+			Executors:     executors,
+			MetaDir:       clusterDir,
+			IsLocal:       isLocal,
+			BinPath:       binPath,
+			DryRun:        clusterDeployPlanOnly,
+			CacheTemplate: clusterDeployCacheTemplate,
 		}
 
 		planner, err := deploy.NewDeployPlanner(plannerConfig)
@@ -345,6 +347,21 @@ Examples:
 			fmt.Printf("Resume with: mup cluster resume %s\n", clusterName)
 			fmt.Printf("Or discard it with: mup cluster destroy %s\n", clusterName)
 			return err
+		}
+
+		// LOCAL-063: populate the template cache on miss so subsequent deploys clone data/ in ms.
+		if clusterDeployCacheTemplate && isLocal && !planner.TemplateCacheHit() && planner.TemplateKey() != "" {
+			tc, tcErr := deploy.NewTemplateCache()
+			if tcErr != nil {
+				fmt.Printf("⚠️  Warning: failed to open template cache: %v\n", tcErr)
+			} else {
+				fmt.Printf("💾 Saving initialized data template (%s)...\n", planner.TemplateKey())
+				if snapErr := tc.SnapshotLiveCluster(ctx, planner.TemplateKey(), clusterDir, clusterName, topo); snapErr != nil {
+					fmt.Printf("⚠️  Warning: failed to save template snapshot: %v\n", snapErr)
+				} else {
+					fmt.Printf("  ✓ Saved template %s\n", planner.TemplateKey())
+				}
+			}
 		}
 
 		fmt.Printf("\n✅ Deployment completed successfully!\n")
@@ -906,6 +923,7 @@ func init() {
 	clusterDeployCmd.Flags().BoolVar(&clusterDeployNoMonitoring, "no-monitoring", false, "Disable monitoring deployment (Victoria Metrics, Grafana, exporters)")
 	clusterDeployCmd.Flags().BoolVar(&clusterDeployPlanOnly, "plan-only", false, "Generate deployment plan without executing (dry-run)")
 	clusterDeployCmd.Flags().BoolVar(&clusterDeployAutoApprove, "auto-approve", false, "Skip confirmation and apply plan automatically")
+	clusterDeployCmd.Flags().BoolVar(&clusterDeployCacheTemplate, "cache-template", false, "Cache/restore initialized data directory by topology hash using copy-on-write cloning")
 	clusterDeployCmd.Flags().StringVar(&clusterDeployPlanFile, "plan-file", "", "Save plan to specific file path (default: auto-generated)")
 	// These flags never had an effect on this command. They stay accepted so
 	// existing scripts keep working, but say so when used.

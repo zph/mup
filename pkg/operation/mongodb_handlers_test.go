@@ -2,12 +2,17 @@ package operation
 
 import (
 	"context"
+	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/zph/mup/pkg/executor"
 	"github.com/zph/mup/pkg/plan"
 	"github.com/zph/mup/pkg/simulation"
 )
@@ -80,6 +85,9 @@ func TestInitReplicaSetHandler_Simulation(t *testing.T) {
 				foundInitiate = true
 				assert.Contains(t, op.Details, "client.Database")
 				assert.Contains(t, op.Details, "rs0")
+				// LOCAL-058: fast local election and heartbeat settings
+				assert.Contains(t, op.Details, "electionTimeoutMillis")
+				assert.Contains(t, op.Details, "heartbeatTimeoutSecs")
 			}
 		}
 	}
@@ -314,4 +322,88 @@ func TestInitReplicaSetHandler_EmptyMembers(t *testing.T) {
 	assert.Error(t, err)
 	assert.Nil(t, result)
 	assert.Contains(t, err.Error(), "no members")
+}
+
+// LOCAL-053: WaitForReadyHandler does not perform an unconditional multi-second sleep.
+func TestWaitForReady_DoesNotSleep(t *testing.T) {
+	handler := &WaitForReadyHandler{}
+	op := &plan.PlannedOperation{
+		Type: plan.OpWaitForReady,
+		Params: map[string]interface{}{
+			"replica_set": "rs0",
+			"timeout":     "2m",
+		},
+	}
+
+	start := time.Now()
+	result, err := handler.Execute(context.Background(), op, simulation.NewExecutor(simulation.NewConfig()))
+	elapsed := time.Since(start)
+
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	assert.True(t, result.Success)
+	assert.Less(t, elapsed, 500*time.Millisecond, "WaitForReadyHandler slept unconditionally for %v", elapsed)
+}
+
+// LOCAL-053: primary election polling uses short intervals and checks immediately.
+func TestWaitForPrimaryElection(t *testing.T) {
+	t.Run("returns as soon as primary appears", func(t *testing.T) {
+		attempts := 0
+		check := func(context.Context) (bool, error) {
+			attempts++
+			return attempts >= 3, nil
+		}
+
+		start := time.Now()
+		err := waitForPrimaryElection(context.Background(), "rs0", check, 5*time.Second, 5*time.Millisecond)
+		require.NoError(t, err)
+		assert.Equal(t, 3, attempts)
+		assert.Less(t, time.Since(start), 500*time.Millisecond)
+	})
+
+	t.Run("returns error on timeout", func(t *testing.T) {
+		check := func(context.Context) (bool, error) { return false, errors.New("not yet") }
+		err := waitForPrimaryElection(context.Background(), "rs0", check, 15*time.Millisecond, 5*time.Millisecond)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "rs0")
+	})
+
+	t.Run("default poll intervals are sub-second", func(t *testing.T) {
+		assert.LessOrEqual(t, primaryElectionPoll, 250*time.Millisecond)
+		assert.LessOrEqual(t, memberReadyPoll, 250*time.Millisecond)
+		assert.LessOrEqual(t, healthCheckPoll, 250*time.Millisecond)
+	})
+}
+
+// LOCAL-057: CopyBinaryHandler symlinks cached binaries instead of copying them.
+func TestCopyBinaryHandler_SymlinksBinaries(t *testing.T) {
+	srcBinDir := filepath.Join(t.TempDir(), "packages", "mongo-8.0", "bin")
+	require.NoError(t, os.MkdirAll(srcBinDir, 0755))
+	for _, name := range []string{"mongod", "mongos", "mongosh"} {
+		require.NoError(t, os.WriteFile(filepath.Join(srcBinDir, name), []byte("#!/bin/sh\n"), 0755))
+	}
+	destDir := filepath.Join(t.TempDir(), "cluster", "v8.0", "bin")
+
+	handler := NewCopyBinaryHandler()
+	op := &plan.PlannedOperation{
+		Type: plan.OpCopyBinary,
+		Params: map[string]interface{}{
+			"source_path": filepath.Join(srcBinDir, "mongod"),
+			"dest_dir":    destDir,
+			"version":     "8.0.40",
+		},
+	}
+
+	_, err := handler.Execute(context.Background(), op, executor.NewLocalExecutor())
+	require.NoError(t, err)
+
+	for _, name := range []string{"mongod", "mongos", "mongosh"} {
+		dst := filepath.Join(destDir, name)
+		info, statErr := os.Lstat(dst)
+		require.NoError(t, statErr)
+		assert.NotZero(t, info.Mode()&os.ModeSymlink, "%s should be a symlink", name)
+		target, readErr := os.Readlink(dst)
+		require.NoError(t, readErr)
+		assert.Equal(t, filepath.Join(srcBinDir, name), target)
+	}
 }

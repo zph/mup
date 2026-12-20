@@ -1946,3 +1946,27 @@ ok  	github.com/zph/mup/test/e2e	137.380s
 - Spec: `docs/specs/custom-binary-bundle-requirements.md`.
 - `BinaryManager.InstallLocalBundle` (`pkg/deploy/custom_bundle.go`) accepts a local MongoDB-formatted `.tgz`/`.tar.gz` archive, `.zip` archive, extracted root directory (`<root>/bin/mongod`), or direct `bin/` directory (`<dir>/mongod`), validates executable `mongod` and archive path safety, preserves any bundled shell (`mongosh`/`mongo`) or installs the pinned shell via `ensureShell`, and publishes into a content-addressed cache slot `<packages>/custom-<version>-<sha256[:12]>-<os>-<arch>/bin`.
 - `--binary-bundle <path>` is wired through `mup cluster deploy` (including plan `OpDownloadBinary` `binary_bundle` parameter, `DownloadBinaryHandler`, and sharded `mongos` validation), `mup cluster upgrade` (`LocalUpgrader` and `LocalNodeOperations`), and `mup playground start` (`Deployer.prepareBinaries`).
+
+## Fast Local Startup (`LOCAL-051..053`)
+
+- Spec: `docs/specs/local-only-safety-requirements.md`.
+- `pkg/supervisor/config.go` configures `startsecs = 1` for `mongod`, `config`, and `mongos` programs so `supervisorctl start` does not stall 5 seconds per process.
+- `pkg/deploy/planner.go` sets `Parallel: true` on `OpStartProcess` and `OpInitReplicaSet` operations and omits the redundant `OpWaitForReady` sleep step after replica set initiation.
+- `pkg/operation/handlers.go`, `pkg/operation/member_readiness.go`, and `pkg/deploy/initialize.go` remove unconditional multi-second sleeps, poll at 200ms intervals for member reachability, primary election, and port readiness, and start `mongos` processes in parallel via `StartProcesses`.
+
+## Embedded Process Supervisor (`LOCAL-054..056`)
+
+- Spec: `docs/specs/local-only-safety-requirements.md`.
+- `pkg/supervisor/ini.go` parses `supervisor.ini`, `[include]` globs/relative files, `[program:*]`, and `[group:*]` in-process.
+- `pkg/supervisor/daemon.go` supervises child process groups concurrently with a 25ms immediate-launch check (instead of blocking on multi-second `startsecs`), 10ms exit polling, unexpected-exit autorestart bounded by `startretries`, rotating log writers, live `reload`, and clean `shutdown`.
+- `pkg/supervisor/server.go`, `pkg/supervisor/manager.go`, and `cmd/mup/supervisor.go` (`mup _supervisor serve` / `mup _supervisor ctl`) serve the JSON control API over `<versionDir>/supervisor.sock` (plus the configured localhost HTTP port) and poll daemon readiness every 10ms; `pkg/supervisor/binary.go` (external `supervisord` download) is removed.
+
+## Fast Fresh Deploys (`LOCAL-057..060`)
+
+- Spec: `docs/specs/local-only-safety-requirements.md`.
+- `CopyBinaryHandler` (`pkg/operation/handlers.go`) and `Deployer.setupVersionBinaries` (`pkg/deploy/deploy.go`) symlink `mongod`, `mongos`, and the shell binary from the immutable package cache instead of copying ~300 MB per deploy.
+- `InitReplicaSetHandler` (`pkg/operation/handlers.go`) and `Deployer.initializeReplicaSet` (`pkg/deploy/initialize.go`) pass `settings: { electionTimeoutMillis: 1000, heartbeatTimeoutSecs: 2 }` to `replSetInitiate`.
+- `DeployPlanner` (`pkg/deploy/planner.go`) starts `mongos` routers in the `initialize` phase after `init_replica_set` and runs `add_shard` in parallel; `DefaultApplier.groupOperationsByParallelization` (`pkg/apply/applier.go`) preserves stage barriers between different parallel operation types.
+- Local default `mongod`/config configs use `cacheSizeGB: 0.25` and `oplogSizeMB: 64` (overridable via `runtime_config`).
+- `LOCAL-061`: `InitReplicaSetHandler` / `Deployer.initializeReplicaSet` use `electionTimeoutMillis: 500`, `heartbeatTimeoutSecs: 2`, and `applyDefaultPrimaryBias` (`priority: 2` on member 0 when no user priorities are set); `waitForMembersReachable` probes pending members concurrently at 50ms intervals; `DeployPlanner` passes all shard members in `addShard` seed strings.
+- `LOCAL-062..063`: `pkg/deploy/template_cache.go`, `RestoreDataHandler` (`plan.OpRestoreData`), and `mup cluster deploy --cache-template` cache initialized cluster `data/` trees under `<storage>/cache/templates/<sha256>/` using APFS/reflink CoW cloning (`cp -cR` / `cp --reflink=auto -a`), restoring in milliseconds and skipping `replSetInitiate`/`add_shard` on cache hit.

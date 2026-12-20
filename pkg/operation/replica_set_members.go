@@ -60,6 +60,28 @@ func replicaSetMemberDocs(members []interface{}, options interface{}) ([]bson.M,
 	return docs, nil
 }
 
+// applyDefaultPrimaryBias biases member 0 to priority 2 when a multi-member
+// replica set has no user-configured priorities (and member 0 is not hidden
+// or non-voting), avoiding split-vote election rounds on fresh local deploys.
+// LOCAL-061
+func applyDefaultPrimaryBias(docs []bson.M) {
+	if len(docs) <= 1 {
+		return
+	}
+	for _, doc := range docs {
+		if _, hasPriority := doc[memberOptPriority]; hasPriority {
+			return
+		}
+	}
+	if hidden, _ := docs[0][memberOptHidden].(bool); hidden {
+		return
+	}
+	if votes, ok := docs[0][memberOptVotes].(int); ok && votes == 0 {
+		return
+	}
+	docs[0][memberOptPriority] = 2.0
+}
+
 // memberOptionsParam accepts the in-memory form and the form produced by
 // loading a plan from JSON.
 func memberOptionsParam(raw interface{}) (map[string]map[string]interface{}, error) {

@@ -231,6 +231,10 @@ func (h *CopyBinaryHandler) Execute(ctx context.Context, op *plan.PlannedOperati
 	// Binary files to copy
 	binaries := []string{"mongod", "mongos", shellBinary}
 
+	if err := exec.CreateDirectory(destDir, 0755); err != nil {
+		return nil, fmt.Errorf("failed to create bin directory %s: %w", destDir, err)
+	}
+
 	copiedFiles := []string{}
 	for _, binary := range binaries {
 		// Get the bin directory from the binary manager's storage path
@@ -239,16 +243,16 @@ func (h *CopyBinaryHandler) Execute(ctx context.Context, op *plan.PlannedOperati
 		srcFile := filepath.Join(binDir, binary)
 		destFile := filepath.Join(destDir, binary)
 
-		// Copy file using UploadFile (works for both local and remote executors)
-		err := exec.UploadFile(srcFile, destFile)
-		if err != nil {
-			return nil, fmt.Errorf("failed to copy %s: %w", binary, err)
-		}
-
-		// Set executable permissions
-		_, err = exec.Execute(fmt.Sprintf("chmod +x %s", destFile))
-		if err != nil {
-			return nil, fmt.Errorf("failed to set permissions on %s: %w", binary, err)
+		// LOCAL-057: symlink from the immutable local package cache instead of copying ~300 MB.
+		if isSimulated(exec) {
+			if err := exec.UploadFile(srcFile, destFile); err != nil {
+				return nil, fmt.Errorf("failed to copy %s: %w", binary, err)
+			}
+		} else {
+			_ = os.Remove(destFile)
+			if err := os.Symlink(srcFile, destFile); err != nil {
+				return nil, fmt.Errorf("failed to symlink %s -> %s: %w", destFile, srcFile, err)
+			}
 		}
 
 		copiedFiles = append(copiedFiles, destFile)
@@ -810,7 +814,7 @@ func (h *GenerateConfigHandler) generateMongodConfig(op *plan.PlannedOperation, 
 			Engine: "wiredTiger",
 			WiredTiger: &template.WiredTigerConfig{
 				EngineConfig: template.WiredTigerEngineConfig{
-					CacheSizeGB: 1.0,
+					CacheSizeGB: defaultLocalCacheSizeGB, // LOCAL-060
 				},
 			},
 		},
@@ -829,6 +833,7 @@ func (h *GenerateConfigHandler) generateMongodConfig(op *plan.PlannedOperation, 
 	if replicaSet != "" {
 		data.Replication = &template.ReplicationConfig{
 			ReplSetName:               replicaSet,
+			OplogSizeMB:               defaultLocalOplogSizeMB, // LOCAL-060
 			EnableMajorityReadConcern: true,
 		}
 	}
@@ -1100,7 +1105,11 @@ func (h *WaitForProcessHandler) Execute(ctx context.Context, op *plan.PlannedOpe
 				Changes: op.Changes,
 			}, nil
 		}
-		time.Sleep(1 * time.Second)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(processReadyPoll):
+		}
 	}
 
 	return nil, fmt.Errorf("timeout waiting for process on port %d", port)
@@ -1128,6 +1137,8 @@ func (h *WaitForReadyHandler) PreHook(ctx context.Context, op *plan.PlannedOpera
 }
 
 // Execute waits for replica set to stabilize
+// LOCAL-053: kept for backwards compatibility with saved plans without an
+// unconditional sleep; primary election is already verified by InitReplicaSetHandler.
 func (h *WaitForReadyHandler) Execute(ctx context.Context, op *plan.PlannedOperation, exec executor.Executor) (*apply.OperationResult, error) {
 	// Parse timeout parameter
 	timeoutStr, ok := op.Params["timeout"].(string)
@@ -1135,21 +1146,11 @@ func (h *WaitForReadyHandler) Execute(ctx context.Context, op *plan.PlannedOpera
 		timeoutStr = "2m"
 	}
 
-	timeout, err := time.ParseDuration(timeoutStr)
-	if err != nil {
+	if _, err := time.ParseDuration(timeoutStr); err != nil {
 		return nil, fmt.Errorf("invalid timeout duration %s: %w", timeoutStr, err)
 	}
 
-	// For now, just sleep for a short time to let the replica set stabilize
-	// In a real implementation, this would check replica set status via MongoDB driver
 	replicaSet, _ := op.Params["replica_set"].(string)
-
-	sleepTime := 5 * time.Second
-	if sleepTime > timeout {
-		sleepTime = timeout
-	}
-
-	time.Sleep(sleepTime)
 
 	return &apply.OperationResult{
 		Success: true,
@@ -1224,6 +1225,8 @@ func (h *InitReplicaSetHandler) Execute(ctx context.Context, op *plan.PlannedOpe
 	if err != nil {
 		return nil, err
 	}
+	// LOCAL-061: bias member 0 when no explicit priorities were configured
+	applyDefaultPrimaryBias(memberDocs)
 
 	// LOCAL-039: every member must answer before the set can be initiated
 	if !isSimulated(exec) {
@@ -1253,7 +1256,20 @@ func (h *InitReplicaSetHandler) Execute(ctx context.Context, op *plan.PlannedOpe
 	// Safety check: Check if replica set is already initialized
 	status, err := mongoClient.RunCommand(initCtx, bson.M{"replSetGetStatus": 1}, true)
 	if err == nil && status["ok"] != nil {
-		// Already initialized
+		// Already initialized (e.g. restored from template cache); ensure primary is elected.
+		poll := primaryElectionPoll
+		if isSimulated(exec) {
+			poll = 0
+		}
+		if electErr := waitForPrimaryElection(initCtx, rsName, func(checkCtx context.Context) (bool, error) {
+			st, cmdErr := mongoClient.RunCommand(checkCtx, bson.M{"replSetGetStatus": 1}, false)
+			if cmdErr != nil {
+				return false, cmdErr
+			}
+			return hasPrimaryMember(st), nil
+		}, primaryElectionTimeout, poll); electErr != nil {
+			return nil, electErr
+		}
 		fmt.Printf("  ✓ Replica set %s already initialized\n", rsName)
 		return &apply.OperationResult{
 			Success: true,
@@ -1267,12 +1283,17 @@ func (h *InitReplicaSetHandler) Execute(ctx context.Context, op *plan.PlannedOpe
 		}, nil
 	}
 
-	// Initialize replica set using replSetInitiate command
+	// LOCAL-058: use fast local election/heartbeat settings so primary election
+	// finishes in ~1-2s instead of waiting for MongoDB's 10s default timeout.
 	initCmd := bson.M{
 		"replSetInitiate": bson.M{
 			"_id":     rsName,
 			"version": 1,
 			"members": memberDocs,
+			"settings": bson.M{
+				"electionTimeoutMillis": defaultLocalElectionTimeoutMillis,
+				"heartbeatTimeoutSecs":  defaultLocalHeartbeatTimeoutSecs,
+			},
 		},
 	}
 
@@ -1309,40 +1330,23 @@ func (h *InitReplicaSetHandler) Execute(ctx context.Context, op *plan.PlannedOpe
 	defer func() { _ = verifyClient.Disconnect(initCtx) }()
 
 	// Poll replSetGetStatus to verify primary election
-	maxRetries := 10 // Reduced for simulation - real code uses 60
-	for i := 0; i < maxRetries; i++ {
-		// Verification check: Poll replica set status (not a safety check - we're verifying what we just did)
-		status, err := verifyClient.RunCommand(initCtx, bson.M{"replSetGetStatus": 1}, false)
-		if err == nil {
-			// Check if we have a primary
-			if statusMembers, ok := status["members"].(bson.A); ok {
-				hasPrimary := false
-				for _, m := range statusMembers {
-					if member, ok := m.(bson.M); ok {
-						stateStr, _ := member["stateStr"].(string)
-						if stateStr == "PRIMARY" {
-							hasPrimary = true
-							break
-						}
-					}
-				}
-
-				if hasPrimary {
-					fmt.Printf("  ✓ Primary elected in replica set %s\n", rsName)
-					break
-				}
-			}
-		}
-
-		// In real mode, wait between retries
-		if !isSimulated(exec) {
-			time.Sleep(2 * time.Second)
-		}
-
-		if i == maxRetries-1 {
-			return nil, fmt.Errorf("timeout waiting for primary election in replica set %s", rsName)
-		}
+	// LOCAL-053: poll at short intervals instead of sleeping 2s between attempts.
+	poll := primaryElectionPoll
+	if isSimulated(exec) {
+		poll = 0
 	}
+	err = waitForPrimaryElection(initCtx, rsName, func(checkCtx context.Context) (bool, error) {
+		// Verification check: Poll replica set status (not a safety check - we're verifying what we just did)
+		status, cmdErr := verifyClient.RunCommand(checkCtx, bson.M{"replSetGetStatus": 1}, false)
+		if cmdErr != nil {
+			return false, cmdErr
+		}
+		return hasPrimaryMember(status), nil
+	}, primaryElectionTimeout, poll)
+	if err != nil {
+		return nil, err
+	}
+	fmt.Printf("  ✓ Primary elected in replica set %s\n", rsName)
 
 	fmt.Printf("  ✓ Initialized replica set '%s' with %d member(s)\n", rsName, len(memberDocs))
 
@@ -1422,6 +1426,13 @@ func (h *AddShardHandler) Execute(ctx context.Context, op *plan.PlannedOperation
 	// Create context with timeout
 	initCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
+
+	// LOCAL-061: wait for mongos to accept connections before opening the addShard client.
+	if !isSimulated(exec) {
+		if err := waitForMembersReachable(initCtx, []string{mongosHost}, pingMember(exec), 30*time.Second, memberReadyPoll); err != nil {
+			return nil, fmt.Errorf("mongos %s not reachable before addShard: %w", mongosHost, err)
+		}
+	}
 
 	// Create MongoDB client for mongos (automatically handles simulation vs real mode)
 	mongoClient, err := NewMongoDBClientForMongos(initCtx, mongosHost, exec)
@@ -1718,8 +1729,61 @@ const (
 	// healthCheckTimeout bounds how long health verification waits for every
 	// node to listen on its port.
 	healthCheckTimeout = 2 * time.Minute
-	healthCheckPoll    = time.Second
+	healthCheckPoll    = 200 * time.Millisecond // LOCAL-053
+	processReadyPoll   = 200 * time.Millisecond // LOCAL-053
+
+	primaryElectionTimeout = 30 * time.Second
+	primaryElectionPoll    = 50 * time.Millisecond // LOCAL-053, LOCAL-061
+
+	// LOCAL-058, LOCAL-061: fast local replica set election/heartbeat settings.
+	defaultLocalElectionTimeoutMillis = 500
+	defaultLocalHeartbeatTimeoutSecs  = 2
+
+	// LOCAL-060: lean local WiredTiger cache and oplog defaults.
+	defaultLocalCacheSizeGB = 0.25
+	defaultLocalOplogSizeMB = 64
 )
+
+func hasPrimaryMember(status bson.M) bool {
+	statusMembers, ok := status["members"].(bson.A)
+	if !ok {
+		return false
+	}
+	for _, m := range statusMembers {
+		if member, ok := m.(bson.M); ok {
+			if stateStr, _ := member["stateStr"].(string); stateStr == "PRIMARY" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// waitForPrimaryElection polls check until a primary is elected or timeout elapses.
+// LOCAL-053
+func waitForPrimaryElection(ctx context.Context, rsName string, check func(context.Context) (bool, error), timeout, poll time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		elected, err := check(ctx)
+		if err == nil && elected {
+			return nil
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return fmt.Errorf("timeout waiting for primary election in replica set %s: %w", rsName, ctxErr)
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("timeout waiting for primary election in replica set %s", rsName)
+		}
+		if poll <= 0 {
+			continue
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("timeout waiting for primary election in replica set %s: %w", rsName, ctx.Err())
+		case <-time.After(poll):
+		}
+	}
+}
 
 // waitForPortsListening polls until every port is listening or timeout
 // passes, and returns the ports that still are not.
@@ -2182,32 +2246,38 @@ func (h *StartSupervisorHandler) Execute(ctx context.Context, op *plan.PlannedOp
 	configPath := filepath.Join(clusterDir, "supervisor.ini")
 	httpPort := supervisor.GetSupervisorHTTPPortForDir(clusterDir)
 
-	// Construct supervisord start command
-	command := fmt.Sprintf("%s -c %s", binaryPath, configPath)
+	// LOCAL-056: spawn embedded mup supervisor daemon
+	command := fmt.Sprintf("%s _supervisor serve -c %s", binaryPath, configPath)
 
 	// LOCAL-026
 	if err := ensureSupervisorPortFree(exec, httpPort, clusterName); err != nil {
 		return nil, err
 	}
 
-	fmt.Printf("  Starting supervisord daemon for cluster %s (HTTP port: %d)...\n", clusterName, httpPort)
+	fmt.Printf("  Starting embedded supervisor daemon for cluster %s (HTTP port: %d)...\n", clusterName, httpPort)
 
 	// Start supervisor in the background (it's a long-running daemon)
 	pid, err := exec.Background(command)
 	if err != nil {
-		return nil, fmt.Errorf("failed to start supervisord: %w", err)
+		return nil, fmt.Errorf("failed to start supervisor daemon: %w", err)
 	}
 
-	// Give supervisord a moment to initialize
-	time.Sleep(500 * time.Millisecond)
-
-	// Verify it's still running
-	running, err := exec.IsProcessRunning(pid)
-	if err != nil || !running {
-		return nil, fmt.Errorf("supervisord failed to start (PID: %d)", pid)
+	// Rapidly poll the control API until ready (no fixed 500ms sleep).
+	if !isSimulated(exec) {
+		readyErr := supervisor.WaitForDaemonReady(ctx, func() *supervisor.ControlClient {
+			return supervisorControlClient(configPath, httpPort)
+		}, 5*time.Second, 10*time.Millisecond)
+		if readyErr != nil {
+			return nil, fmt.Errorf("supervisor daemon failed to start (PID: %d): %w", pid, readyErr)
+		}
+	} else {
+		running, err := exec.IsProcessRunning(pid)
+		if err != nil || !running {
+			return nil, fmt.Errorf("supervisor daemon failed to start (PID: %d)", pid)
+		}
 	}
 
-	fmt.Printf("  ✓ Supervisord daemon started (PID: %d)\n", pid)
+	fmt.Printf("  ✓ Supervisor daemon started (PID: %d)\n", pid)
 
 	return &apply.OperationResult{
 		Success: true,
@@ -2238,5 +2308,47 @@ func (h *StartSupervisorHandler) PostHook(ctx context.Context, op *plan.PlannedO
 	result.Metadata["verified"] = true
 	result.Metadata["http_port"] = httpPort
 
+	return result, nil
+}
+
+// RestoreDataHandler restores a pre-initialized template data/ directory into
+// a fresh cluster using CoW cloning.
+// LOCAL-062, LOCAL-063
+type RestoreDataHandler struct{}
+
+func (h *RestoreDataHandler) IsComplete(ctx context.Context, op *plan.PlannedOperation, exec executor.Executor) (bool, error) {
+	return false, nil
+}
+
+func (h *RestoreDataHandler) PreHook(ctx context.Context, op *plan.PlannedOperation, exec executor.Executor) (*HookResult, error) {
+	result := NewHookResult()
+	if _, ok := op.Params["source_data_dir"].(string); !ok {
+		result.AddError("missing required parameter: source_data_dir")
+	}
+	if _, ok := op.Params["dest_data_dir"].(string); !ok {
+		result.AddError("missing required parameter: dest_data_dir")
+	}
+	return result, nil
+}
+
+func (h *RestoreDataHandler) Execute(ctx context.Context, op *plan.PlannedOperation, exec executor.Executor) (*apply.OperationResult, error) {
+	srcDir, _ := op.Params["source_data_dir"].(string)
+	dstDir, _ := op.Params["dest_data_dir"].(string)
+	if isSimulated(exec) {
+		return simulatedResult(exec, op, fmt.Sprintf("clone template data %s -> %s", srcDir, dstDir))
+	}
+	if err := deploy.CloneDirectory(srcDir, dstDir); err != nil {
+		return nil, fmt.Errorf("failed to restore template data %s -> %s: %w", srcDir, dstDir, err)
+	}
+	return &apply.OperationResult{
+		Success: true,
+		Output:  fmt.Sprintf("Cloned template data dir %s -> %s", srcDir, dstDir),
+		Changes: op.Changes,
+	}, nil
+}
+
+func (h *RestoreDataHandler) PostHook(ctx context.Context, op *plan.PlannedOperation, exec executor.Executor) (*HookResult, error) {
+	result := NewHookResult()
+	result.Metadata["verified"] = true
 	return result, nil
 }

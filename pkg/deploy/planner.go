@@ -21,18 +21,22 @@ import (
 // DeployPlanner generates plans for cluster deployments
 // REQ-PM-022: Uses PathResolver and ClusterLayout for consistent path management
 type DeployPlanner struct {
-	clusterName  string
-	version      string
-	variant      Variant
-	topology     *topology.Topology
-	executors    map[string]executor.Executor
-	metaDir      string
-	isLocal      bool
-	binaryBundle string
-	binPath      string
-	dryRun       bool
-	layout       *paths.ClusterLayout     // REQ-PM-009 to REQ-PM-015
-	pathResolver *paths.LocalPathResolver // REQ-PM-001 to REQ-PM-003
+	clusterName      string
+	version          string
+	variant          Variant
+	topology         *topology.Topology
+	executors        map[string]executor.Executor
+	metaDir          string
+	isLocal          bool
+	binaryBundle     string
+	binPath          string
+	dryRun           bool
+	cacheTemplate    bool
+	templateCacheDir string // optional override for tests
+	templateKey      string
+	templateDataDir  string                   // non-empty when GeneratePlan found a cache hit
+	layout           *paths.ClusterLayout     // REQ-PM-009 to REQ-PM-015
+	pathResolver     *paths.LocalPathResolver // REQ-PM-001 to REQ-PM-003
 }
 
 // NewDeployPlanner creates a new deploy planner
@@ -45,34 +49,44 @@ func NewDeployPlanner(config *PlannerConfig) (*DeployPlanner, error) {
 	pathResolver := paths.NewLocalPathResolver(config.MetaDir, config.Version)
 
 	return &DeployPlanner{
-		clusterName:  config.ClusterName,
-		version:      config.Version,
-		variant:      config.Variant,
-		topology:     config.Topology,
-		executors:    config.Executors,
-		metaDir:      config.MetaDir,
-		isLocal:      config.IsLocal,
-		binaryBundle: config.BinaryBundle,
-		binPath:      config.BinPath,
-		dryRun:       config.DryRun,
-		layout:       layout,
-		pathResolver: pathResolver,
+		clusterName:      config.ClusterName,
+		version:          config.Version,
+		variant:          config.Variant,
+		topology:         config.Topology,
+		executors:        config.Executors,
+		metaDir:          config.MetaDir,
+		isLocal:          config.IsLocal,
+		binaryBundle:     config.BinaryBundle,
+		binPath:          config.BinPath,
+		dryRun:           config.DryRun,
+		cacheTemplate:    config.CacheTemplate,
+		templateCacheDir: config.TemplateCacheDir,
+		layout:           layout,
+		pathResolver:     pathResolver,
 	}, nil
 }
 
 // PlannerConfig contains configuration for the planner
 type PlannerConfig struct {
-	ClusterName string
-	Version     string
-	Variant     Variant
-	Topology    *topology.Topology
-	Executors   map[string]executor.Executor
-	MetaDir     string
-	IsLocal     bool
-	BinaryBundle string
-	BinPath     string
-	DryRun      bool
+	ClusterName      string
+	Version          string
+	Variant          Variant
+	Topology         *topology.Topology
+	Executors        map[string]executor.Executor
+	MetaDir          string
+	IsLocal          bool
+	BinaryBundle     string
+	BinPath          string
+	DryRun           bool
+	CacheTemplate    bool
+	TemplateCacheDir string
 }
+
+// TemplateKey returns the resolved template cache key computed during GeneratePlan.
+func (p *DeployPlanner) TemplateKey() string { return p.templateKey }
+
+// TemplateCacheHit reports whether GeneratePlan found a cached data/ snapshot.
+func (p *DeployPlanner) TemplateCacheHit() bool { return p.templateDataDir != "" }
 
 // GeneratePlan generates a deployment plan
 func (p *DeployPlanner) GeneratePlan(ctx context.Context) (*plan.Plan, error) {
@@ -93,6 +107,26 @@ func (p *DeployPlanner) GeneratePlan(ctx context.Context) (*plan.Plan, error) {
 	// LOCAL-006: validate after allocation so allocated ports are checked for conflicts too
 	if err := p.topology.Validate(); err != nil {
 		return nil, fmt.Errorf("invalid topology: %w", err)
+	}
+
+	// LOCAL-062, LOCAL-063: look up pre-initialized template data/ snapshot after port allocation.
+	if p.cacheTemplate && p.isLocal {
+		key, keyErr := ComputeTemplateKey(p.variant, p.version, p.binPath, p.topology)
+		if keyErr != nil {
+			return nil, keyErr
+		}
+		p.templateKey = key
+		var tc *TemplateCache
+		if p.templateCacheDir != "" {
+			tc = NewTemplateCacheAt(p.templateCacheDir)
+		} else if opened, tcErr := NewTemplateCache(); tcErr == nil {
+			tc = opened
+		}
+		if tc != nil {
+			if dataDir, ok := tc.EntryDataDir(key); ok {
+				p.templateDataDir = dataDir
+			}
+		}
 	}
 
 	// Run validation first
@@ -254,8 +288,8 @@ func (p *DeployPlanner) generatePreparePhase() plan.PlannedPhase {
 		Type:        plan.OpDownloadBinary,
 		Description: binaryDesc,
 		Target: plan.OperationTarget{
-			Type: "binary",
-			Name: fmt.Sprintf("mongodb-%s", p.version),
+			Type:   "binary",
+			Name:   fmt.Sprintf("mongodb-%s", p.version),
 			Params: binaryParams,
 		},
 		Changes: []plan.Change{
@@ -371,6 +405,32 @@ func (p *DeployPlanner) generatePreparePhase() plan.PlannedPhase {
 		},
 		Parallel: false,
 	})
+	opIndex++
+
+	// LOCAL-063: on template cache hit, clone the pre-initialized data/ tree in prepare.
+	if p.templateDataDir != "" {
+		dstDataDir := p.layout.DataDir()
+		operations = append(operations, plan.PlannedOperation{
+			ID:          plan.NewOperationID("prepare", opIndex),
+			Type:        plan.OpRestoreData,
+			Description: fmt.Sprintf("Clone cached template data (%s) -> %s", p.templateKey, dstDataDir),
+			Target: plan.OperationTarget{
+				Type: "directory",
+				Name: dstDataDir,
+			},
+			Params: map[string]interface{}{
+				"source_data_dir": p.templateDataDir,
+				"dest_data_dir":   dstDataDir,
+				"template_key":    p.templateKey,
+			},
+			Changes: []plan.Change{{
+				ResourceType: "directory",
+				ResourceID:   dstDataDir,
+				Action:       plan.ActionCreate,
+			}},
+			Parallel: false,
+		})
+	}
 
 	return plan.PlannedPhase{
 		Name:              "prepare",
@@ -652,7 +712,7 @@ func (p *DeployPlanner) generateDeployPhase() plan.PlannedPhase {
 					Action:       plan.ActionStart,
 				},
 			},
-			Parallel: false,
+			Parallel: true, // LOCAL-052
 		})
 		opIndex++
 	}
@@ -709,62 +769,61 @@ func (p *DeployPlanner) generateDeployPhase() plan.PlannedPhase {
 					Action:       plan.ActionStart,
 				},
 			},
-			Parallel: false,
+			Parallel: true, // LOCAL-052
 		})
 		opIndex++
 	}
 
-	// Start mongos routers last (after shards are initialized)
-	for _, mongos := range p.topology.Mongos {
-		configPath, _ := p.pathResolver.ConfigFile("mongos", mongos.Host, mongos.Port)
-		programName := naming.GetProgramName("mongos", mongos.Port)
-		operations = append(operations, plan.PlannedOperation{
-			ID:          plan.NewOperationID("deploy", opIndex),
-			Type:        plan.OpStartProcess,
-			Description: fmt.Sprintf("Start mongos router via supervisorctl: %s", programName),
-			Target: plan.OperationTarget{
-				Type: "mongos",
-				Name: fmt.Sprintf("mongos-%s-%d", mongos.Host, mongos.Port),
-				Host: mongos.Host,
-				Port: mongos.Port,
-			},
-			Params: map[string]interface{}{
-				"program_name":      programName,
-				"supervisor_config": supervisorConfigPath,
-				"supervisor_port":   supervisorPort,
-			},
-			PreConditions: []plan.SafetyCheck{
-				{
-					ID:          fmt.Sprintf("config_exists_%d", mongos.Port),
-					Description: fmt.Sprintf("Config file exists: %s", configPath),
-					CheckType:   "file_exists",
-					Target:      configPath,
-					Params: map[string]interface{}{
-						"path": configPath,
-					},
-					Required: true,
+	// LOCAL-059: mongos routers start in the initialize phase after CSRS
+	// replica set initiation so they connect immediately without CSRS backoff.
+	// LOCAL-063: on template cache hit, CSRS is already initialized on disk so
+	// mongos can start right alongside config servers and shard mongods.
+	if p.templateDataDir != "" {
+		for _, mongos := range p.topology.Mongos {
+			configPath, _ := p.pathResolver.ConfigFile("mongos", mongos.Host, mongos.Port)
+			programName := naming.GetProgramName("mongos", mongos.Port)
+			operations = append(operations, plan.PlannedOperation{
+				ID:          plan.NewOperationID("deploy", opIndex),
+				Type:        plan.OpStartProcess,
+				Description: fmt.Sprintf("Start mongos router via supervisorctl: %s", programName),
+				Target: plan.OperationTarget{
+					Type: "mongos",
+					Name: fmt.Sprintf("mongos-%s-%d", mongos.Host, mongos.Port),
+					Host: mongos.Host,
+					Port: mongos.Port,
 				},
-				{
-					ID:          fmt.Sprintf("port_available_%d", mongos.Port),
-					Description: fmt.Sprintf("Port %d is available", mongos.Port),
-					CheckType:   "port_available",
-					Target:      mongos.Host,
-					Params: map[string]interface{}{
-						"port": float64(mongos.Port),
-					},
-					Required: true,
+				Params: map[string]interface{}{
+					"program_name":      programName,
+					"supervisor_config": supervisorConfigPath,
+					"supervisor_port":   supervisorPort,
 				},
-			},
-			Changes: []plan.Change{
-				{
+				PreConditions: []plan.SafetyCheck{
+					{
+						ID:          fmt.Sprintf("config_exists_%d", mongos.Port),
+						Description: fmt.Sprintf("Config file exists: %s", configPath),
+						CheckType:   "file_exists",
+						Target:      configPath,
+						Params:      map[string]interface{}{"path": configPath},
+						Required:    true,
+					},
+					{
+						ID:          fmt.Sprintf("port_available_%d", mongos.Port),
+						Description: fmt.Sprintf("Port %d is available", mongos.Port),
+						CheckType:   "port_available",
+						Target:      mongos.Host,
+						Params:      map[string]interface{}{"port": float64(mongos.Port)},
+						Required:    true,
+					},
+				},
+				Changes: []plan.Change{{
 					ResourceType: "process",
 					ResourceID:   fmt.Sprintf("mongos-%s-%d", mongos.Host, mongos.Port),
 					Action:       plan.ActionStart,
-				},
-			},
-			Parallel: false,
-		})
-		opIndex++
+				}},
+				Parallel: true,
+			})
+			opIndex++
+		}
 	}
 
 	return plan.PlannedPhase{
@@ -852,31 +911,72 @@ func (p *DeployPlanner) generateInitializePhase() plan.PlannedPhase {
 					Action:       plan.ActionCreate,
 				},
 			},
-			Parallel: false,
-		})
-		opIndex++
-
-		// Wait for replica set to stabilize
-		operations = append(operations, plan.PlannedOperation{
-			ID:          plan.NewOperationID("initialize", opIndex),
-			Type:        plan.OpWaitForReady,
-			Description: fmt.Sprintf("Wait for replica set '%s' to elect PRIMARY and stabilize", rsName),
-			Target: plan.OperationTarget{
-				Type: "replica_set",
-				Name: rsName,
-			},
-			Params: map[string]interface{}{
-				"replica_set": rsName,
-				"timeout":     "2m",
-			},
-			Changes:  []plan.Change{},
-			Parallel: false,
+			Parallel: true, // LOCAL-052
 		})
 		opIndex++
 	}
 
 	// Add shards if sharded cluster
-	if len(p.topology.Mongos) > 0 {
+	// LOCAL-063: on template cache hit, CSRS config.shards already has every
+	// shard and mongos was already started in deploy, so skip mongos start and add_shard.
+	if len(p.topology.Mongos) > 0 && p.templateDataDir == "" {
+		// LOCAL-059: start mongos routers after CSRS and shard replica sets
+		// have elected primaries so mongos connects on the first attempt.
+		versionDir := p.layout.VersionDir(p.version)
+		supervisorConfigPath := filepath.Join(versionDir, "supervisor.ini")
+		supervisorPort := supervisor.GetSupervisorHTTPPortForDir(versionDir)
+		for _, mongos := range p.topology.Mongos {
+			configPath, _ := p.pathResolver.ConfigFile("mongos", mongos.Host, mongos.Port)
+			programName := naming.GetProgramName("mongos", mongos.Port)
+			operations = append(operations, plan.PlannedOperation{
+				ID:          plan.NewOperationID("initialize", opIndex),
+				Type:        plan.OpStartProcess,
+				Description: fmt.Sprintf("Start mongos router via supervisorctl: %s", programName),
+				Target: plan.OperationTarget{
+					Type: "mongos",
+					Name: fmt.Sprintf("mongos-%s-%d", mongos.Host, mongos.Port),
+					Host: mongos.Host,
+					Port: mongos.Port,
+				},
+				Params: map[string]interface{}{
+					"program_name":      programName,
+					"supervisor_config": supervisorConfigPath,
+					"supervisor_port":   supervisorPort,
+				},
+				PreConditions: []plan.SafetyCheck{
+					{
+						ID:          fmt.Sprintf("config_exists_%d", mongos.Port),
+						Description: fmt.Sprintf("Config file exists: %s", configPath),
+						CheckType:   "file_exists",
+						Target:      configPath,
+						Params: map[string]interface{}{
+							"path": configPath,
+						},
+						Required: true,
+					},
+					{
+						ID:          fmt.Sprintf("port_available_%d", mongos.Port),
+						Description: fmt.Sprintf("Port %d is available", mongos.Port),
+						CheckType:   "port_available",
+						Target:      mongos.Host,
+						Params: map[string]interface{}{
+							"port": float64(mongos.Port),
+						},
+						Required: true,
+					},
+				},
+				Changes: []plan.Change{
+					{
+						ResourceType: "process",
+						ResourceID:   fmt.Sprintf("mongos-%s-%d", mongos.Host, mongos.Port),
+						Action:       plan.ActionStart,
+					},
+				},
+				Parallel: true, // LOCAL-059
+			})
+			opIndex++
+		}
+
 		// Group mongod nodes by replica set to create shards
 		shards := make(map[string][]string)
 		for _, node := range p.topology.Mongod {
@@ -889,9 +989,16 @@ func (p *DeployPlanner) generateInitializePhase() plan.PlannedPhase {
 		// Get first mongos for shard operations
 		mongosHost := fmt.Sprintf("%s:%d", normalizeHost(p.topology.Mongos[0].Host), p.topology.Mongos[0].Port)
 
-		// Add each shard to the cluster
-		for rsName, members := range shards {
-			shardConnStr := fmt.Sprintf("%s/%s", rsName, members[0])
+		// Add each shard to the cluster in deterministic name order
+		shardNames := make([]string, 0, len(shards))
+		for rsName := range shards {
+			shardNames = append(shardNames, rsName)
+		}
+		sort.Strings(shardNames)
+		for _, rsName := range shardNames {
+			members := shards[rsName]
+			// LOCAL-061: pass full replica-set seed list to addShard.
+			shardConnStr := fmt.Sprintf("%s/%s", rsName, strings.Join(members, ","))
 			operations = append(operations, plan.PlannedOperation{
 				ID:          plan.NewOperationID("initialize", opIndex),
 				Type:        plan.OpAddShard,
@@ -913,7 +1020,7 @@ func (p *DeployPlanner) generateInitializePhase() plan.PlannedPhase {
 						Action:       plan.ActionCreate,
 					},
 				},
-				Parallel: false,
+				Parallel: true, // LOCAL-059
 			})
 			opIndex++
 		}

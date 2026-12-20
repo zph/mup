@@ -3,9 +3,10 @@ package operation
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"time"
-
-	"github.com/zph/mup/pkg/paths"
 
 	"github.com/zph/mup/pkg/apply"
 	"github.com/zph/mup/pkg/executor"
@@ -49,23 +50,20 @@ func simulatedFileResult(exec executor.Executor, op *plan.PlannedOperation, path
 	}, nil
 }
 
-// simulatedSupervisordBinary stands in for the supervisord path in simulated commands.
-const simulatedSupervisordBinary = "supervisord"
+// simulatedSupervisordBinary stands in for the mup binary path in simulated commands.
+const simulatedSupervisordBinary = "mup"
 
-// supervisordBinaryPath returns the cached supervisord binary, downloading it
-// if needed. Under simulation it returns a placeholder and downloads nothing.
+// supervisordBinaryPath returns the path to the current mup executable for
+// running the embedded supervisor. Under simulation it returns a placeholder.
+// LOCAL-056
 func supervisordBinaryPath(exec executor.Executor) (string, error) {
 	if isSimulated(exec) {
 		return simulatedSupervisordBinary, nil
 	}
 
-	cacheDir, err := paths.BinCacheDir()
+	binaryPath, err := supervisor.ResolveMupBinary()
 	if err != nil {
-		return "", err
-	}
-	binaryPath, err := supervisor.GetSupervisordBinary(cacheDir)
-	if err != nil {
-		return "", fmt.Errorf("failed to get supervisord binary: %w", err)
+		return "", fmt.Errorf("failed to resolve mup binary: %w", err)
 	}
 	return binaryPath, nil
 }
@@ -108,15 +106,38 @@ func executeBounded(ctx context.Context, exec executor.Executor, command string,
 	return bounded.ExecuteContext(boundedCtx, command)
 }
 
-// supervisorctl runs a supervisord control command against a cluster's
-// supervisor and returns its output.
-func supervisorctl(ctx context.Context, exec executor.Executor, configPath string, port int, args string, timeout time.Duration) (string, error) {
-	binaryPath, err := supervisordBinaryPath(exec)
-	if err != nil {
-		return "", err
+// supervisorControlClient builds an in-process ControlClient for a cluster's
+// embedded supervisor, preferring the Unix socket when present.
+func supervisorControlClient(configPath string, port int) *supervisor.ControlClient {
+	sockPath := supervisor.SocketPath(filepath.Dir(configPath))
+	if _, err := os.Stat(sockPath); err == nil {
+		return supervisor.NewUnixControlClient(sockPath)
 	}
-	command := fmt.Sprintf("%s ctl -c %s -s http://localhost:%d %s", binaryPath, configPath, port, args)
-	return executeBounded(ctx, exec, command, timeout)
+	if port > 0 {
+		return supervisor.NewHTTPControlClient(fmt.Sprintf("http://127.0.0.1:%d", port))
+	}
+	return supervisor.NewUnixControlClient(sockPath)
+}
+
+// supervisorctl runs a supervisor control command against a cluster's
+// embedded supervisor and returns its output. Under simulation it records the
+// command via exec; in real mode it calls the daemon directly over Unix/HTTP
+// without forking a subprocess.
+// LOCAL-056
+func supervisorctl(ctx context.Context, exec executor.Executor, configPath string, port int, args string, timeout time.Duration) (string, error) {
+	if isSimulated(exec) {
+		binaryPath, err := supervisordBinaryPath(exec)
+		if err != nil {
+			return "", err
+		}
+		command := fmt.Sprintf("%s _supervisor ctl -c %s -s http://localhost:%d %s", binaryPath, configPath, port, args)
+		return executeBounded(ctx, exec, command, timeout)
+	}
+	boundedCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	var out strings.Builder
+	err := supervisor.RunControlCommand(boundedCtx, supervisorControlClient(configPath, port), strings.Fields(args), &out)
+	return out.String(), err
 }
 
 // supervisorResponding reports whether the supervisor answers on its control port.
