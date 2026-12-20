@@ -259,6 +259,34 @@ mup cluster deploy prod-rs topology.yaml --version 7.0
 # Connection: mongosh 'mongodb://localhost:27017'
 ```
 
+### Deploy, Upgrade, or Run Playground with a Custom Binary Bundle
+
+Supply a local MongoDB-formatted `.tgz`/`.tar.gz` archive, `.zip` archive, extracted root directory (`<root>/bin/mongod`), or direct `bin/` directory via `--binary-bundle` to run custom MongoDB builds without downloading upstream server binaries.
+
+```bash
+# 1. Package custom binaries in MongoDB's release layout (include mongos for sharded clusters)
+mkdir -p mongodb-custom-8.0.38/bin
+cp /path/to/mongod /path/to/mongos /path/to/mongosh mongodb-custom-8.0.38/bin/
+chmod +x mongodb-custom-8.0.38/bin/*
+tar -czf mongodb-custom-8.0.38.tgz mongodb-custom-8.0.38
+
+# 2. Deploy a sharded or replica-set cluster from the bundle
+mup cluster deploy my-custom sharded.yaml \
+  --version 8.0.38 \
+  --binary-bundle ./mongodb-custom-8.0.38.tgz \
+  --auto-approve
+
+# 3. Upgrade an existing cluster to a new custom bundle
+mup cluster upgrade my-custom \
+  --to-version 8.0.38 \
+  --binary-bundle ./mongodb-custom-8.0.38-v2.tgz
+
+# 4. Or launch a 3-node local playground from the bundle
+mup playground start --version 8.0.38 --binary-bundle ./mongodb-custom-8.0.38.tgz
+```
+
+If the bundle omits `mongosh` (or `mongo` for 3.6), `mup` installs the pinned compatible shell automatically; if a compatible shell is already in the bundle's `bin/`, it is preserved with zero network access.
+
 ### Plan Management
 
 View and manage deployment plans:
