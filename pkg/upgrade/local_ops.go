@@ -38,8 +38,8 @@ type LocalNodeOperations struct {
 	newBinPath    string // New version bin directory
 
 	// Version strings
-	fromVersion string // e.g., "4.0"
-	toVersion   string // e.g., "4.2"
+	fromVersion  string // e.g., "4.0"
+	toVersion    string // e.g., "4.2"
 	binaryBundle string
 }
 
