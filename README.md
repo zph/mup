@@ -287,6 +287,20 @@ mup playground start --version 8.0.38 --binary-bundle ./mongodb-custom-8.0.38.tg
 
 If the bundle omits `mongosh` (or `mongo` for 3.6), `mup` installs the pinned compatible shell automatically; if a compatible shell is already in the bundle's `bin/`, it is preserved with zero network access.
 
+#### Bundle Contents & Layout
+
+- **Accepted formats:** `.tgz`/`.tar.gz` archive (`<root>/bin/mongod` or `bin/mongod`), `.zip` archive (`<root>/bin/mongod` or `bin/mongod`), extracted root directory (`<dir>/bin/mongod`), or direct binary directory (`<dir>/mongod`).
+- **Permissions & safety:** Server and shell binaries must have executable permissions (`chmod +x`). Non-executable files in `bin/` are skipped, and archives with `../` or absolute paths are rejected.
+- **No manifest required:** `--version` controls config templates, shell compatibility, and the content-addressed cache slot (`custom-<version>-<sha256[:12]>-<os>-<arch>/bin`).
+
+| Binary in `bin/` | Requirement | Notes |
+|---|---|---|
+| `mongod` | Required | Validated on install before caching. |
+| `mongos` | Required for sharded topologies | Verified during pre-flight validation when `mongos_servers` is non-empty. |
+| `mongosh` (4.0+) | Optional | Preserved offline if bundled; otherwise `mup` downloads the pinned compatible `mongosh`. |
+| `mongo` (3.6) | Required for 3.6 | MongoDB 3.6 uses the archive-bundled legacy shell. |
+| Other executables | Optional | Any other executable files in `bin/` are copied into the cached package. |
+
 ### Plan Management
 
 View and manage deployment plans:
