@@ -40,9 +40,9 @@ type ProgramSpec struct {
 	Directory    string
 	AutoStart    bool
 	AutoRestart  string // "false", "true", "unexpected"
-	StartSecs    time.Duration
+	StartGrace   time.Duration
 	StartRetries int
-	StopWaitSecs time.Duration
+	StopWait     time.Duration
 	StopSignal   syscall.Signal
 	StdoutLog    string
 	StderrLog    string
@@ -190,9 +190,7 @@ func parseINIFile(path string, cfg *DaemonConfig, visited map[string]bool) error
 			}
 		case sec == "include":
 			if v := kv["files"]; v != "" {
-				for _, field := range strings.Fields(v) {
-					includePatterns = append(includePatterns, field)
-				}
+				includePatterns = append(includePatterns, strings.Fields(v)...)
 			}
 		case strings.HasPrefix(sec, "program:"):
 			name := strings.TrimSpace(strings.TrimPrefix(sec, "program:"))
@@ -259,9 +257,9 @@ func buildProgramSpec(name string, kv map[string]string) (*ProgramSpec, error) {
 		Directory:    kv["directory"],
 		AutoStart:    parseBool(kv["autostart"], false),
 		AutoRestart:  strings.ToLower(kv["autorestart"]),
-		StartSecs:    time.Duration(parseInt(kv["startsecs"], defaultStartSecs)) * time.Second,
+		StartGrace:   time.Duration(parseInt(kv["startsecs"], defaultStartSecs)) * time.Second,
 		StartRetries: parseInt(kv["startretries"], defaultStartRetries),
-		StopWaitSecs: time.Duration(parseInt(kv["stopwaitsecs"], defaultStopWaitSecs)) * time.Second,
+		StopWait:     time.Duration(parseInt(kv["stopwaitsecs"], defaultStopWaitSecs)) * time.Second,
 		StopSignal:   parseSignal(kv["stopsignal"]),
 		StdoutLog:    kv["stdout_logfile"],
 		StderrLog:    kv["stderr_logfile"],

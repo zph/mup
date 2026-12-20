@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -216,7 +217,7 @@ func (c *TemplateCache) SnapshotLiveCluster(ctx context.Context, key, clusterDir
 	if err := c.snapshotWithFsyncLock(ctx, key, dataDir, topo); err == nil {
 		return nil
 	}
-	return c.snapshotWithStopRestart(ctx, key, clusterDir, clusterName, dataDir, topo)
+	return c.snapshotWithStopRestart(key, clusterDir, clusterName, dataDir, topo)
 }
 
 func (c *TemplateCache) snapshotWithFsyncLock(ctx context.Context, key, dataDir string, topo *topology.Topology) error {
@@ -285,7 +286,7 @@ func (c *TemplateCache) snapshotWithFsyncLock(ctx context.Context, key, dataDir 
 	return c.SaveDataDir(key, dataDir)
 }
 
-func (c *TemplateCache) snapshotWithStopRestart(ctx context.Context, key, clusterDir, clusterName, dataDir string, topo *topology.Topology) error {
+func (c *TemplateCache) snapshotWithStopRestart(key, clusterDir, clusterName, dataDir string, topo *topology.Topology) error {
 	supMgr, err := supervisor.LoadManager(clusterDir, clusterName)
 	if err != nil {
 		return fmt.Errorf("load supervisor for template snapshot: %w", err)
@@ -320,7 +321,7 @@ func (c *TemplateCache) snapshotWithStopRestart(ctx context.Context, key, cluste
 	allProgs = append(allProgs, mongosProgs...)
 	if len(allProgs) > 0 {
 		if startErr := supMgr.StartProcesses(allProgs); startErr != nil {
-			return fmt.Errorf("restart processes after snapshot: %w (save err: %v)", startErr, saveErr)
+			return errors.Join(fmt.Errorf("restart processes after snapshot: %w", startErr), saveErr)
 		}
 	}
 	return saveErr

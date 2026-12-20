@@ -129,7 +129,7 @@ func (d *Daemon) Reload() error {
 			wg.Add(1)
 			go func(p *managedProc) {
 				defer wg.Done()
-				_ = p.stop()
+				p.stop()
 			}(proc)
 		}
 		wg.Wait()
@@ -244,9 +244,7 @@ func (d *Daemon) StopTargets(targets []string) error {
 		return err
 	}
 	var (
-		wg   sync.WaitGroup
-		mu   sync.Mutex
-		errs []error
+		wg sync.WaitGroup
 	)
 	for _, name := range names {
 		d.mu.Lock()
@@ -256,17 +254,13 @@ func (d *Daemon) StopTargets(targets []string) error {
 			continue
 		}
 		wg.Add(1)
-		go func(n string, p *managedProc) {
+		go func(p *managedProc) {
 			defer wg.Done()
-			if stopErr := p.stop(); stopErr != nil {
-				mu.Lock()
-				errs = append(errs, fmt.Errorf("%s: %w", n, stopErr))
-				mu.Unlock()
-			}
-		}(name, proc)
+			p.stop()
+		}(proc)
 	}
 	wg.Wait()
-	return errors.Join(errs...)
+	return nil
 }
 
 // RestartTargets stops then starts the named programs/groups concurrently.
@@ -328,7 +322,7 @@ func (d *Daemon) Shutdown() error {
 		wg.Add(1)
 		go func(p *managedProc) {
 			defer wg.Done()
-			_ = p.stop()
+			p.stop()
 		}(proc)
 	}
 	wg.Wait()
@@ -476,8 +470,8 @@ func (p *managedProc) monitor(cmd *exec.Cmd, done chan struct{}, stdoutW, stderr
 		return
 	}
 
-	// Reset retry count if the process stayed up longer than StartSecs.
-	if spec.StartSecs > 0 && time.Since(p.startedAt) >= spec.StartSecs {
+	// Reset retry count if the process stayed up longer than StartGrace.
+	if spec.StartGrace > 0 && time.Since(p.startedAt) >= spec.StartGrace {
 		p.retries = 0
 	}
 	if p.retries >= spec.StartRetries {
@@ -510,14 +504,14 @@ func (p *managedProc) monitor(cmd *exec.Cmd, done chan struct{}, stdoutW, stderr
 	_, _ = p.spawnLocked()
 }
 
-func (p *managedProc) stop() error {
+func (p *managedProc) stop() {
 	p.mu.Lock()
 	p.wantRunning = false
 	p.stopReq = true
 	cmd := p.cmd
 	done := p.done
 	sig := p.spec.StopSignal
-	waitLimit := p.spec.StopWaitSecs
+	waitLimit := p.spec.StopWait
 	if waitLimit <= 0 {
 		waitLimit = defaultStopWaitSecs * time.Second
 	}
@@ -526,7 +520,7 @@ func (p *managedProc) stop() error {
 		p.pid = 0
 		p.description = "Stopped"
 		p.mu.Unlock()
-		return nil
+		return
 	}
 	pid := cmd.Process.Pid
 	p.state = StateStopping
@@ -540,7 +534,7 @@ func (p *managedProc) stop() error {
 
 	select {
 	case <-done:
-		return nil
+		return
 	case <-time.After(waitLimit):
 	}
 
@@ -552,7 +546,6 @@ func (p *managedProc) stop() error {
 	case <-done:
 	case <-time.After(5 * time.Second):
 	}
-	return nil
 }
 
 func mergeEnv(base []string, extra map[string]string) []string {
