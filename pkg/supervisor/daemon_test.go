@@ -3,10 +3,12 @@ package supervisor
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -254,4 +256,153 @@ func TestConfigGenerator_WrapperScriptsUseMup(t *testing.T) {
 	ctlBytes, err := os.ReadFile(filepath.Join(versionDir, "bin", "supervisorctl"))
 	require.NoError(t, err)
 	assert.Contains(t, string(ctlBytes), "_supervisor ctl")
+}
+
+const local064Deadline = 5 * time.Second
+
+// LOCAL-064: launch records and file barriers expose duplicate and orphan children.
+func local064Daemon(t *testing.T) (*Daemon, string) {
+	t.Helper()
+	dir := t.TempDir()
+	script := `#!/bin/sh
+cd "$1" || exit 2
+echo $$ >> launches
+trap 'touch terminated; while [ -e hold ] && [ ! -e release ]; do sleep 0.01; done; exit 0' TERM
+touch ready
+if [ ! -e first ]; then
+ touch first
+ while [ ! -e crash ]; do sleep 0.01; done
+ exit 1
+fi
+while :; do sleep 0.01; done
+`
+	scriptPath := filepath.Join(dir, "child.sh")
+	require.NoError(t, os.WriteFile(scriptPath, []byte(script), 0700))
+	cfgPath := filepath.Join(dir, "supervisor.ini")
+	require.NoError(t, os.WriteFile(cfgPath, []byte("[program:child]\ncommand = /bin/sh "+scriptPath+" "+dir+"\nautorestart = unexpected\nstartretries = 5\nstopwaitsecs = 3\nstopsignal = TERM\n"), 0600))
+	d, err := NewDaemon(cfgPath)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "release"), nil, 0600))
+		require.NoError(t, d.Shutdown())
+		for _, pid := range local064PIDs(t, dir) {
+			if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+				t.Errorf("cleanup pid %d: %v", pid, err)
+			}
+		}
+	})
+	require.NoError(t, d.StartTargets([]string{"child"}))
+	require.Eventually(t, func() bool { _, err := os.Stat(filepath.Join(dir, "ready")); return err == nil }, local064Deadline, time.Millisecond)
+	return d, dir
+}
+
+func local064PIDs(t *testing.T, dir string) []int {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(dir, "launches"))
+	require.NoError(t, err)
+	var pids []int
+	for _, line := range strings.Fields(string(data)) {
+		pid, err := strconv.Atoi(line)
+		require.NoError(t, err)
+		pids = append(pids, pid)
+	}
+	return pids
+}
+
+func local064State(t *testing.T, d *Daemon, state ProcessState) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		statuses, err := d.Status([]string{"child"})
+		return err == nil && len(statuses) == 1 && statuses[0].ProcessState() == state
+	}, local064Deadline, time.Millisecond)
+}
+
+func local064Backoff(t *testing.T, d *Daemon, dir string) {
+	t.Helper()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "crash"), nil, 0600))
+	local064State(t, d, StateBackoff)
+}
+
+func local064NoLaterLaunch(t *testing.T, dir string, count int) {
+	t.Helper()
+	require.Eventually(t, func() bool { return len(local064PIDs(t, dir)) == count }, local064Deadline, time.Millisecond)
+	// Observe beyond the pending first retry's deadline.
+	require.Never(t, func() bool { return len(local064PIDs(t, dir)) != count }, 3*restartBackoffBase, stopPollInterval)
+}
+
+func TestDaemon_ManualStartDuringBackoffNoDuplicateChild(t *testing.T) {
+	t.Run("LOCAL-064", func(t *testing.T) {
+		d, dir := local064Daemon(t)
+		local064Backoff(t, d, dir)
+		require.NoError(t, d.StartTargets([]string{"child"}))
+		local064NoLaterLaunch(t, dir, 2)
+		pids := local064PIDs(t, dir)
+		require.NoError(t, syscall.Kill(pids[1], 0))
+		require.NoError(t, d.Shutdown())
+		for _, pid := range pids {
+			require.True(t, waitForProcessExit(context.Background(), pid, local064Deadline), "orphan pid %d", pid)
+		}
+	})
+}
+
+func TestDaemon_StopDuringBackoff(t *testing.T) {
+	t.Run("LOCAL-064", func(t *testing.T) {
+		d, dir := local064Daemon(t)
+		local064Backoff(t, d, dir)
+		require.NoError(t, d.StopTargets([]string{"child"}))
+		local064NoLaterLaunch(t, dir, 1)
+		local064State(t, d, StateStopped)
+	})
+}
+
+func TestDaemon_StopStartDuringBackoff(t *testing.T) {
+	t.Run("LOCAL-064", func(t *testing.T) {
+		d, dir := local064Daemon(t)
+		local064Backoff(t, d, dir)
+		require.NoError(t, d.StopTargets([]string{"child"}))
+		require.NoError(t, d.StartTargets([]string{"child"}))
+		local064NoLaterLaunch(t, dir, 2)
+		local064State(t, d, StateRunning)
+	})
+}
+
+func TestDaemon_StartWhileStopping(t *testing.T) {
+	t.Run("LOCAL-064", func(t *testing.T) {
+		d, dir := local064Daemon(t)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "hold"), nil, 0600))
+		stopped := make(chan error, 1)
+		go func() { stopped <- d.StopTargets([]string{"child"}) }()
+		local064State(t, d, StateStopping)
+		require.ErrorContains(t, d.StartTargets([]string{"child"}), "stopping")
+		require.Len(t, local064PIDs(t, dir), 1)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "release"), nil, 0600))
+		require.NoError(t, <-stopped)
+		local064State(t, d, StateStopped)
+		// Bypass the first-launch crash barrier after the intentional stop.
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "first"), nil, 0600))
+		require.NoError(t, d.StartTargets([]string{"child"}))
+		require.Eventually(t, func() bool { return len(local064PIDs(t, dir)) == 2 }, local064Deadline, time.Millisecond)
+	})
+}
+
+func TestDaemon_ShutdownRejectsConcurrentStart(t *testing.T) {
+	t.Run("LOCAL-064", func(t *testing.T) {
+		d, dir := local064Daemon(t)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "hold"), nil, 0600))
+		d.mu.Lock()
+		captured := d.procs["child"]
+		d.mu.Unlock()
+		shutdown := make(chan error, 1)
+		go func() { shutdown <- d.Shutdown() }()
+		local064State(t, d, StateStopping)
+		require.ErrorContains(t, captured.start(), "shutting down")
+		require.ErrorContains(t, d.StartTargets([]string{"child"}), "shutting down")
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "release"), nil, 0600))
+		require.NoError(t, <-shutdown)
+		require.ErrorContains(t, d.StartTargets([]string{"child"}), "shutting down")
+		require.Len(t, local064PIDs(t, dir), 1)
+		for _, pid := range local064PIDs(t, dir) {
+			require.True(t, waitForProcessExit(context.Background(), pid, local064Deadline))
+		}
+	})
 }

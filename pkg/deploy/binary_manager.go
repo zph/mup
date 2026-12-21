@@ -18,13 +18,12 @@ import (
 	"sync"
 	"time"
 
-	"github.com/zph/mup/pkg/paths"
-
 	"golang.org/x/mod/semver"
 	"golang.org/x/text/cases"
 	"golang.org/x/text/language"
 
 	"github.com/zph/mup/pkg/mongo"
+	"github.com/zph/mup/pkg/paths"
 )
 
 const (
@@ -51,15 +50,23 @@ func GetCurrentPlatform() Platform {
 	}
 }
 
+// LOCAL-067: configurable roots retain production defaults.
+const (
+	defaultPerconaDownloadBaseURL   = "https://downloads.percona.com/downloads"
+	defaultPerconaRepositoryBaseURL = "https://repo.percona.com"
+)
+
 // BinaryManager manages MongoDB binaries for multiple platforms
 type BinaryManager struct {
-	cacheDir    string            // Base cache directory (~/.mup/storage/packages)
-	storageDir  string            // Storage directory (~/.mup/storage)
-	binPaths    map[string]string // platformKey -> binPath
-	mu          sync.Mutex
-	versionJSON *MongoDBFullJSON // Cached version data
-	versionMu   sync.Mutex
-	httpClient  *http.Client
+	perconaDownloadBaseURL   string
+	perconaRepositoryBaseURL string
+	cacheDir                 string            // Base cache directory (~/.mup/storage/packages)
+	storageDir               string            // Storage directory (~/.mup/storage)
+	binPaths                 map[string]string // platformKey -> binPath
+	mu                       sync.Mutex
+	versionJSON              *MongoDBFullJSON // Cached version data
+	versionMu                sync.Mutex
+	httpClient               *http.Client
 
 	// archiveSHA256 maps a download URL to the checksum published for it.
 	archiveSHA256 map[string]string
@@ -807,6 +814,12 @@ func (bm *BinaryManager) constructFallbackURL(version, targetOS, mongoArch strin
 // [UPG-002] Percona URL format:
 // https://downloads.percona.com/downloads/percona-server-mongodb-{major.minor}/percona-server-mongodb-{version}/binary/tarball/percona-server-mongodb-{version}-{platform}-{arch}.tar.gz
 func (bm *BinaryManager) buildPerconaURL(version string, platform Platform) (string, error) {
+	// LOCAL-067
+	baseURL := bm.perconaDownloadBaseURL
+	if baseURL == "" {
+		baseURL = defaultPerconaDownloadBaseURL
+	}
+	baseURL = strings.TrimRight(baseURL, "/")
 	// Extract major.minor version (e.g., "7.0" from "7.0.5-4")
 	versionParts := strings.Split(version, ".")
 	if len(versionParts) < 2 {
@@ -850,16 +863,16 @@ func (bm *BinaryManager) buildPerconaURL(version string, platform Platform) (str
 	if platform.OS == "linux" {
 		for _, osID := range osIdentifiers {
 			url := fmt.Sprintf(
-				"https://downloads.percona.com/downloads/percona-server-mongodb-%s/percona-server-mongodb-%s/binary/tarball/percona-server-mongodb-%s-%s.%s-minimal.tar.gz",
-				majorMinor, version, version, perconaArch, osID,
+				"%s/percona-server-mongodb-%s/percona-server-mongodb-%s/binary/tarball/percona-server-mongodb-%s-%s.%s-minimal.tar.gz",
+				baseURL, majorMinor, version, version, perconaArch, osID,
 			)
 			urlVariants = append(urlVariants, url)
 		}
 
 		// Also try generic minimal (without OS)
 		genericURL := fmt.Sprintf(
-			"https://downloads.percona.com/downloads/percona-server-mongodb-%s/percona-server-mongodb-%s/binary/tarball/percona-server-mongodb-%s-%s-minimal.tar.gz",
-			majorMinor, version, version, perconaArch,
+			"%s/percona-server-mongodb-%s/percona-server-mongodb-%s/binary/tarball/percona-server-mongodb-%s-%s-minimal.tar.gz",
+			baseURL, majorMinor, version, version, perconaArch,
 		)
 		urlVariants = append(urlVariants, genericURL)
 	}
@@ -867,12 +880,15 @@ func (bm *BinaryManager) buildPerconaURL(version string, platform Platform) (str
 	var lastErr error
 	for _, url := range urlVariants {
 		// Verify URL exists with HEAD request
-		resp, err := http.Head(url)
+		resp, err := bm.client().Head(url)
 		if err != nil {
-			lastErr = err
+			lastErr = fmt.Errorf("HEAD %s: %w", url, err)
 			continue
 		}
-		_ = resp.Body.Close()
+		if err := resp.Body.Close(); err != nil {
+			lastErr = fmt.Errorf("close HEAD %s: %w", url, err)
+			continue
+		}
 
 		if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusMovedPermanently || resp.StatusCode == http.StatusFound {
 			return url, nil
@@ -938,7 +954,12 @@ func (bm *BinaryManager) buildPerconaDebURLs(version string, platform Platform) 
 	}
 
 	// Base URL pattern (note: uses psmdb-60, psmdb-44, psmdb-36, etc. without dots in version)
-	baseURL := fmt.Sprintf("https://repo.percona.com/psmdb-%s/apt/pool/main/p/%s", repoVersion, pkgDir)
+	// LOCAL-067
+	root := bm.perconaRepositoryBaseURL
+	if root == "" {
+		root = defaultPerconaRepositoryBaseURL
+	}
+	baseURL := fmt.Sprintf("%s/psmdb-%s/apt/pool/main/p/%s", strings.TrimRight(root, "/"), repoVersion, pkgDir)
 
 	// Packages we need: server (mongod) and mongos. Only series before 5.0
 	// also need a shell package (the legacy mongo shell); for 5.0 and later
@@ -965,7 +986,9 @@ func (bm *BinaryManager) buildPerconaDebURLs(version string, platform Platform) 
 				allFound = false
 				break
 			}
-			_ = resp.Body.Close()
+			if err := resp.Body.Close(); err != nil {
+				return nil, fmt.Errorf("close HEAD %s: %w", url, err)
+			}
 			if resp.StatusCode != http.StatusOK {
 				allFound = false
 				break

@@ -47,9 +47,12 @@ type managedProc struct {
 	done        chan struct{}
 	wantRunning bool
 	stopReq     bool
-	retries     int
-	stdoutFile  *rotatingLogWriter
-	stderrFile  *rotatingLogWriter
+	// LOCAL-064: lifecycle ownership and shutdown are guarded by mu.
+	generation   uint64
+	shuttingDown bool
+	retries      int
+	stdoutFile   *rotatingLogWriter
+	stderrFile   *rotatingLogWriter
 }
 
 // NewDaemon loads configPath and constructs a new embedded Daemon.
@@ -97,6 +100,10 @@ func (d *Daemon) Reload() error {
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
+
+	if d.shuttingDn {
+		return errors.New("daemon is shutting down")
+	}
 
 	var toStop []*managedProc
 	for name, proc := range d.procs {
@@ -206,6 +213,13 @@ func (d *Daemon) resolveTargets(targets []string) ([]string, error) {
 // StartTargets starts one or more programs/groups concurrently.
 // LOCAL-055
 func (d *Daemon) StartTargets(targets []string) error {
+	// LOCAL-064: reject shutdown before dispatch; each child also gates under its lock.
+	d.mu.Lock()
+	shuttingDown := d.shuttingDn
+	d.mu.Unlock()
+	if shuttingDown {
+		return errors.New("daemon is shutting down")
+	}
 	names, err := d.resolveTargets(targets)
 	if err != nil {
 		return err
@@ -312,7 +326,11 @@ func (d *Daemon) Shutdown() error {
 	}
 	d.shuttingDn = true
 	procs := make([]*managedProc, 0, len(d.procs))
+	// LOCAL-064: mark every child before any stop releases its ownership.
 	for _, proc := range d.procs {
+		proc.mu.Lock()
+		proc.shuttingDown = true
+		proc.mu.Unlock()
 		procs = append(procs, proc)
 	}
 	d.mu.Unlock()
@@ -347,12 +365,22 @@ func (p *managedProc) status() *ProcessStatus {
 	}
 }
 
+// LOCAL-064: manual starts invalidate pending restart callbacks.
 func (p *managedProc) start() error {
 	p.mu.Lock()
+	if p.shuttingDown {
+		p.mu.Unlock()
+		return errors.New("daemon is shutting down")
+	}
+	if p.state == StateStopping {
+		p.mu.Unlock()
+		return errors.New("process is stopping")
+	}
 	if p.state == StateRunning || p.state == StateStarting {
 		p.mu.Unlock()
 		return nil
 	}
+	p.generation++
 	p.wantRunning = true
 	p.stopReq = false
 	p.retries = 0
@@ -429,11 +457,14 @@ func (p *managedProc) monitor(cmd *exec.Cmd, done chan struct{}, stdoutW, stderr
 	closeLogs(stdoutW, stderrW)
 
 	p.mu.Lock()
-	// Clear current process handle if still ours.
-	if p.cmd == cmd {
-		p.cmd = nil
-		p.pid = 0
+	// LOCAL-064: only the current child may mutate lifecycle state.
+	if p.cmd != cmd {
+		close(done)
+		p.mu.Unlock()
+		return
 	}
+	p.cmd = nil
+	p.pid = 0
 	stoppedIntentionally := p.stopReq || !p.wantRunning
 	spec := p.spec
 	if stoppedIntentionally {
@@ -487,6 +518,7 @@ func (p *managedProc) monitor(cmd *exec.Cmd, done chan struct{}, stdoutW, stderr
 	if backoff > restartBackoffCap {
 		backoff = restartBackoffCap
 	}
+	generation := p.generation
 	p.state = StateBackoff
 	p.description = fmt.Sprintf("Backoff (retry %d/%d)", p.retries, spec.StartRetries)
 	close(done)
@@ -496,16 +528,19 @@ func (p *managedProc) monitor(cmd *exec.Cmd, done chan struct{}, stdoutW, stderr
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.stopReq || !p.wantRunning {
-		p.state = StateStopped
-		p.description = "Stopped"
+	// LOCAL-064: stale sleepers cannot replace a newer child or its state.
+	if p.shuttingDown || p.generation != generation || p.state != StateBackoff || p.cmd != nil || p.stopReq || !p.wantRunning {
 		return
 	}
-	_, _ = p.spawnLocked()
+	if _, err := p.spawnLocked(); err != nil {
+		return
+	}
 }
 
 func (p *managedProc) stop() {
 	p.mu.Lock()
+	// LOCAL-064: invalidate any BACKOFF callback before releasing the lock.
+	p.generation++
 	p.wantRunning = false
 	p.stopReq = true
 	cmd := p.cmd

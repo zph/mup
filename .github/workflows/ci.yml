@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: [ main, develop ]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -41,6 +45,15 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+
+      - name: Build CLI
+        run: go build -o ./bin/mup ./cmd/mup
+
+      - name: Compile integration tests
+        run: go test -run='^$' -tags=integration ./...
+
+      - name: Compile E2E tests
+        run: go test -run='^$' -tags=e2e ./test/e2e/...
 
       - name: Run unit tests
         run: go test -short -race ./...

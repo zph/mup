@@ -1,4 +1,4 @@
-.PHONY: all build clean test install help deps fmt lint lint-ci check
+.PHONY: all build clean test install help deps fmt lint lint-ci check test-compile-tags
 
 # Binary output directory
 BIN_DIR := ./bin
@@ -44,6 +44,19 @@ test-short:
 test-integration:
 	@echo "Running integration tests (this may download binaries)..."
 	$(GOTEST) -v -tags=integration ./...
+
+## test-compile-tags: Compile integration and E2E tests without running test cases
+test-compile-tags:
+	@log=$$(mktemp /tmp/mup-test-compile-tags.XXXXXX); \
+	if { $(GOCMD) test -run='^$$' -tags=integration ./... && \
+		$(GOCMD) test -run='^$$' -tags=e2e ./test/e2e/...; } >"$$log" 2>&1; then \
+		echo "PASS test-compile-tags (log: $$log)"; \
+	else \
+		status=$$?; \
+		sed -n '/FAIL/p; /[Ee]rror/p; /undefined:/p' "$$log"; \
+		echo "FAIL test-compile-tags (log: $$log)"; \
+		exit $$status; \
+	fi
 
 ## test-coverage: Run tests with coverage (excluding integration tests)
 test-coverage:
@@ -113,7 +126,7 @@ fmt:
 lint:
 	@echo "Running linter..."
 	@if command -v golangci-lint >/dev/null 2>&1; then \
-		golangci-lint run ./...; \
+		golangci-lint run ./... || exit $$?; \
 		echo "✓ Lint complete"; \
 	else \
 		echo "golangci-lint not installed. Install with: go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@latest"; \

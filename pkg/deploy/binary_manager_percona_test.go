@@ -1,9 +1,14 @@
 package deploy
 
 import (
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -83,11 +88,27 @@ func TestBinaryManager_GetBinPathWithVariant_Percona(t *testing.T) {
 }
 
 func TestBinaryManager_BuildPerconaURL(t *testing.T) {
-	bm, err := NewBinaryManager()
-	if err != nil {
-		t.Fatalf("Failed to create binary manager: %v", err)
-	}
-	defer bm.Close()
+	// LOCAL-067: every probe uses the configured local transport and root.
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		if r.Method != http.MethodHead {
+			t.Errorf("method %s", r.Method)
+		}
+		if !strings.HasPrefix(r.URL.Path, "/prefix/percona-server-mongodb-") {
+			t.Errorf("path %s", r.URL.Path)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	client := server.Client()
+	client.Transport = &perconaProbeTransport{base: client.Transport, host: strings.TrimPrefix(server.URL, "http://")}
+	bm := &BinaryManager{httpClient: client, perconaDownloadBaseURL: server.URL + "/prefix/"}
+	defer func() {
+		if requests != 2 {
+			t.Errorf("requests = %d, want 2", requests)
+		}
+	}()
 
 	testCases := []struct {
 		name     string
@@ -134,7 +155,7 @@ func TestBinaryManager_BuildPerconaURL(t *testing.T) {
 	}
 
 	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
+		t.Run("LOCAL-067/"+tc.name, func(t *testing.T) {
 			url, err := bm.buildPerconaURL(tc.version, tc.platform)
 
 			if tc.wantErr {
@@ -231,4 +252,139 @@ func containsMiddle(s, substr string) bool {
 		}
 	}
 	return false
+}
+
+// LOCAL-067: reject every request outside the local configured server.
+type perconaProbeTransport struct {
+	base      http.RoundTripper
+	host      string
+	calls     int
+	failFirst bool
+	failure   error
+}
+
+func (p *perconaProbeTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.Host != p.host {
+		return nil, fmt.Errorf("external probe forbidden: %s", r.URL.Host)
+	}
+	p.calls++
+	if p.failFirst && p.calls == 1 {
+		return nil, p.failure
+	}
+	return p.base.RoundTrip(r)
+}
+func TestBinaryManager_PerconaHEADStatuses(t *testing.T) {
+	for _, status := range []int{200, 301, 302, 404, 500} {
+		t.Run(fmt.Sprintf("LOCAL-067/%d", status), func(t *testing.T) {
+			requests := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests++
+				if r.Method != http.MethodHead {
+					t.Errorf("method %s", r.Method)
+				}
+				code := status
+				if requests > 1 {
+					code = http.StatusOK
+				}
+				w.WriteHeader(code)
+			}))
+			defer server.Close()
+			client := server.Client()
+			transport := &perconaProbeTransport{base: client.Transport, host: strings.TrimPrefix(server.URL, "http://")}
+			client.Transport = transport
+			client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+			bm := &BinaryManager{httpClient: client, perconaDownloadBaseURL: server.URL + "/root/"}
+			url, err := bm.buildPerconaURL("8.0.12-4", Platform{OS: "linux", Arch: "arm64"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantCalls := 1
+			wantOS := "bookworm"
+			if status >= 400 {
+				wantCalls = 2
+				wantOS = "jammy"
+			}
+			if requests != wantCalls || !strings.Contains(url, "aarch64."+wantOS) {
+				t.Fatalf("requests %d, url %s", requests, url)
+			}
+			before := transport.calls
+			for _, platform := range []Platform{{OS: "windows", Arch: "amd64"}, {OS: "darwin", Arch: "amd64"}} {
+				if _, err := bm.buildPerconaURL("8.0.12-4", platform); err == nil {
+					t.Error("unsupported OS accepted")
+				}
+			}
+			if transport.calls != before {
+				t.Error("unsupported OS sent request")
+			}
+			sentinel := errors.New("transport failure")
+			transport.failFirst = true
+			transport.failure = sentinel
+			transport.calls = 0
+			if _, err := bm.buildPerconaURL("8.0.12-4", Platform{OS: "linux", Arch: "amd64"}); err != nil {
+				t.Fatal(err)
+			}
+			if transport.calls != 2 {
+				t.Errorf("transport fallback calls %d", transport.calls)
+			}
+			bm.httpClient = &http.Client{Transport: perconaFailTransport{err: sentinel}}
+			if _, err := bm.buildPerconaURL("8.0.12-4", Platform{OS: "linux", Arch: "amd64"}); !errors.Is(err, sentinel) {
+				t.Errorf("lost transport error: %v", err)
+			}
+		})
+	}
+}
+
+type perconaFailTransport struct{ err error }
+
+func (p perconaFailTransport) RoundTrip(*http.Request) (*http.Response, error) { return nil, p.err }
+func TestBinaryManager_PerconaDebFallback(t *testing.T) {
+	t.Run("LOCAL-067", func(t *testing.T) {
+		const version = "8.0.12-4"
+		const pool = "pool/main/p/percona-server-mongodb/"
+		sum := strings.Repeat("a", 64)
+		heads, gets := 0, 0
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasPrefix(r.URL.Path, "/downloads/") {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			if r.Method == http.MethodHead {
+				heads++
+				if !strings.HasPrefix(r.URL.Path, "/repo/psmdb-80/apt/"+pool) || !strings.HasSuffix(r.URL.Path, ".noble_amd64.deb") {
+					t.Errorf("deb path %s", r.URL.Path)
+				}
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			gets++
+			if r.URL.Path != "/repo/psmdb-80/apt/dists/noble/main/binary-amd64/Packages" {
+				t.Errorf("index path %s", r.URL.Path)
+			}
+			for _, component := range []string{"server", "mongos"} {
+				if _, err := fmt.Fprintf(w, "Filename: %spercona-server-mongodb-%s_%s.noble_amd64.deb\nSHA256: %s\n\n", pool, component, version, sum); err != nil {
+					t.Error(err)
+				}
+			}
+		}))
+		defer server.Close()
+		client := server.Client()
+		client.Transport = &perconaProbeTransport{base: client.Transport, host: strings.TrimPrefix(server.URL, "http://")}
+		bm := &BinaryManager{httpClient: client, perconaDownloadBaseURL: server.URL + "/downloads/", perconaRepositoryBaseURL: server.URL + "/repo/"}
+		platform := Platform{OS: "linux", Arch: "amd64"}
+		if _, err := bm.buildPerconaURL(version, platform); err == nil {
+			t.Fatal("tarball expected to fail")
+		}
+		urls, err := bm.buildPerconaDebURLs(version, platform)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(urls) != 2 || heads != 2 || gets != 1 {
+			t.Fatalf("urls %v HEADs %d GETs %d", urls, heads, gets)
+		}
+		for _, url := range urls {
+			if got, ok := bm.publishedChecksum(url); !ok || got != sum {
+				t.Errorf("checksum %s %t", got, ok)
+			}
+		}
+	})
 }

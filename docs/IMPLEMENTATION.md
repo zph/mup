@@ -1970,3 +1970,16 @@ ok  	github.com/zph/mup/test/e2e	137.380s
 - Local default `mongod`/config configs use `cacheSizeGB: 0.25` and `oplogSizeMB: 64` (overridable via `runtime_config`).
 - `LOCAL-061`: `InitReplicaSetHandler` / `Deployer.initializeReplicaSet` use `electionTimeoutMillis: 500`, `heartbeatTimeoutSecs: 2`, and `applyDefaultPrimaryBias` (`priority: 2` on member 0 when no user priorities are set); `waitForMembersReachable` probes pending members concurrently at 50ms intervals; `DeployPlanner` passes all shard members in `addShard` seed strings.
 - `LOCAL-062..063`: `pkg/deploy/template_cache.go`, `RestoreDataHandler` (`plan.OpRestoreData`), and `mup cluster deploy --cache-template` cache initialized cluster `data/` trees under `<storage>/cache/templates/<sha256>/` using APFS/reflink CoW cloning (`cp -cR` / `cp --reflink=auto -a`), restoring in milliseconds and skipping `replSetInitiate`/`add_shard` on cache hit.
+
+## Local Lifecycle and Cache Safety (`LOCAL-064..067`)
+
+- `LOCAL-064`: Supervisor restart generations invalidate stale backoff retries; starts reject STOPPING processes and shutdown gates new launches.
+- `LOCAL-065`: Snapshot cleanup attempts every eligible unlock and disconnect. Cleanup errors remain visible and block stop/restart fallback, even when saving succeeded; a completed cache entry may remain valid after cleanup fails.
+- `LOCAL-066`: Template cache schema 2 preserves config-server and mongod member order in cache keys while keeping map serialization deterministic.
+- `LOCAL-067`: Percona archive and repository probes use the configured HTTP client and roots, allowing isolated local HTTP tests.
+
+`make test` runs short unit tests; `make build` writes `bin/mup`;
+`make test-compile-tags` compiles integration and E2E tests without running test cases
+and prints its full-output log path. CI also builds, compiles both tag sets, runs
+short unit tests with race detection, and cancels superseded workflow runs.
+`make lint` and `make check` propagate linter failures; both require golangci-lint v2.

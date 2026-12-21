@@ -12,7 +12,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"sort"
 	"sync"
 	"time"
 
@@ -26,7 +25,7 @@ import (
 )
 
 const (
-	templateCacheSchemaVersion = 1
+	templateCacheSchemaVersion = 2 // LOCAL-066: member order is part of identity.
 	templateCompleteMarker     = ".complete"
 	templateDataSubdir         = "data"
 )
@@ -94,18 +93,7 @@ func ComputeTemplateKey(variant Variant, version, binPath string, topo *topology
 			RuntimeConfig: m.RuntimeConfig,
 		})
 	}
-	sort.Slice(input.ConfigSvr, func(i, j int) bool {
-		if input.ConfigSvr[i].Port != input.ConfigSvr[j].Port {
-			return input.ConfigSvr[i].Port < input.ConfigSvr[j].Port
-		}
-		return input.ConfigSvr[i].Host < input.ConfigSvr[j].Host
-	})
-	sort.Slice(input.Mongod, func(i, j int) bool {
-		if input.Mongod[i].Port != input.Mongod[j].Port {
-			return input.Mongod[i].Port < input.Mongod[j].Port
-		}
-		return input.Mongod[i].Host < input.Mongod[j].Host
-	})
+	// LOCAL-066: preserve the topology member order.
 
 	payload, err := json.Marshal(input)
 	if err != nil {
@@ -214,10 +202,49 @@ func (c *TemplateCache) RestoreDataDir(key, dstDataDir string) error {
 // LOCAL-063
 func (c *TemplateCache) SnapshotLiveCluster(ctx context.Context, key, clusterDir, clusterName string, topo *topology.Topology) error {
 	dataDir := paths.NewClusterLayout(clusterDir).DataDir()
-	if err := c.snapshotWithFsyncLock(ctx, key, dataDir, topo); err == nil {
+	return snapshotWithFallback(func() error {
+		return c.snapshotWithFsyncLock(ctx, key, dataDir, topo)
+	}, func() error {
+		return c.snapshotWithStopRestart(key, clusterDir, clusterName, dataDir, topo)
+	})
+}
+
+// LOCAL-065: cleanup failures must never be hidden by a successful fallback.
+type fsyncCleanupError struct{ err error }
+
+func (e *fsyncCleanupError) Error() string { return e.err.Error() }
+
+func (e *fsyncCleanupError) Unwrap() error { return e.err }
+
+func snapshotWithFallback(attempt, fallback func() error) error {
+	err := attempt()
+	if err == nil {
 		return nil
 	}
-	return c.snapshotWithStopRestart(key, clusterDir, clusterName, dataDir, topo)
+	var cleanup *fsyncCleanupError
+	if errors.As(err, &cleanup) {
+		return err
+	}
+	if fallbackErr := fallback(); fallbackErr != nil {
+		return errors.Join(err, fallbackErr)
+	}
+	return nil
+}
+
+type fsyncClient interface {
+	Lock(context.Context) error
+	Unlock(context.Context) error
+	Disconnect(context.Context) error
+}
+
+type mongoFsyncClient struct{ *mongo.Client }
+
+func (c mongoFsyncClient) Lock(ctx context.Context) error {
+	return c.Database("admin").RunCommand(ctx, bson.D{{Key: "fsync", Value: 1}, {Key: "lock", Value: true}}).Err()
+}
+
+func (c mongoFsyncClient) Unlock(ctx context.Context) error {
+	return c.Database("admin").RunCommand(ctx, bson.D{{Key: "fsyncUnlock", Value: 1}}).Err()
 }
 
 func (c *TemplateCache) snapshotWithFsyncLock(ctx context.Context, key, dataDir string, topo *topology.Topology) error {
@@ -228,62 +255,73 @@ func (c *TemplateCache) snapshotWithFsyncLock(ctx context.Context, key, dataDir 
 	for _, n := range topo.Mongod {
 		hosts = append(hosts, fmt.Sprintf("%s:%d", normalizeHost(n.Host), n.Port))
 	}
-	if len(hosts) == 0 {
-		return c.SaveDataDir(key, dataDir)
-	}
+	return snapshotFsync(ctx, hosts, func(ctx context.Context, h string) (fsyncClient, error) {
+		cl, err := mongo.Connect(ctx, options.Client().ApplyURI("mongodb://"+h).SetDirect(true).SetServerSelectionTimeout(5*time.Second).SetConnectTimeout(5*time.Second))
+		if err != nil {
+			return nil, err
+		}
+		return mongoFsyncClient{cl}, nil
+	}, func() error { return c.SaveDataDir(key, dataDir) })
+}
 
+// LOCAL-065: index-owned results keep lock/cleanup parallel without shared writes.
+// A completed snapshot remains valid if subsequent cleanup reports an error.
+func snapshotFsync(ctx context.Context, hosts []string, connect func(context.Context, string) (fsyncClient, error), save func() error) error {
 	lockCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-
-	clients := make([]*mongo.Client, len(hosts))
+	clients := make([]fsyncClient, len(hosts))
 	locked := make([]bool, len(hosts))
-	errList := make([]error, len(hosts))
+	failures := make([]error, len(hosts))
 	var wg sync.WaitGroup
 	for i, host := range hosts {
 		wg.Add(1)
 		go func(idx int, h string) {
 			defer wg.Done()
-			cl, err := mongo.Connect(lockCtx, options.Client().ApplyURI("mongodb://"+h).SetDirect(true).SetServerSelectionTimeout(5*time.Second).SetConnectTimeout(5*time.Second))
+			cl, err := connect(lockCtx, h)
 			if err != nil {
-				errList[idx] = err
+				failures[idx] = fmt.Errorf("connect %s: %w", h, err)
 				return
 			}
 			clients[idx] = cl
-			if err := cl.Database("admin").RunCommand(lockCtx, bson.D{{Key: "fsync", Value: 1}, {Key: "lock", Value: true}}).Err(); err != nil {
-				errList[idx] = err
+			if err := cl.Lock(lockCtx); err != nil {
+				failures[idx] = fmt.Errorf("fsyncLock %s: %w", h, err)
 				return
 			}
 			locked[idx] = true
 		}(i, host)
 	}
 	wg.Wait()
-
-	defer func() {
-		unlockCtx, unlockCancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer unlockCancel()
-		var uwg sync.WaitGroup
-		for i, cl := range clients {
-			if cl == nil {
-				continue
-			}
-			uwg.Add(1)
-			go func(idx int, c *mongo.Client) {
-				defer uwg.Done()
-				if locked[idx] {
-					_ = c.Database("admin").RunCommand(unlockCtx, bson.D{{Key: "fsyncUnlock", Value: 1}}).Err()
-				}
-				_ = c.Disconnect(unlockCtx)
-			}(i, cl)
-		}
-		uwg.Wait()
-	}()
-
-	for i, err := range errList {
-		if err != nil {
-			return fmt.Errorf("fsyncLock %s: %w", hosts[i], err)
-		}
+	result := errors.Join(failures...)
+	if result == nil {
+		result = save()
 	}
-	return c.SaveDataDir(key, dataDir)
+	cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cleanupCancel()
+	cleanupErrors := make([]error, len(hosts))
+	for i, client := range clients {
+		if client == nil {
+			continue
+		}
+		wg.Add(1)
+		go func(idx int, cl fsyncClient) {
+			defer wg.Done()
+			var unlockErr, disconnectErr error
+			if locked[idx] {
+				if err := cl.Unlock(cleanupCtx); err != nil {
+					unlockErr = fmt.Errorf("fsyncUnlock %s: %w", hosts[idx], err)
+				}
+			}
+			if err := cl.Disconnect(cleanupCtx); err != nil {
+				disconnectErr = fmt.Errorf("disconnect %s: %w", hosts[idx], err)
+			}
+			cleanupErrors[idx] = errors.Join(unlockErr, disconnectErr)
+		}(i, client)
+	}
+	wg.Wait()
+	if err := errors.Join(cleanupErrors...); err != nil {
+		return errors.Join(result, &fsyncCleanupError{err: err})
+	}
+	return result
 }
 
 func (c *TemplateCache) snapshotWithStopRestart(key, clusterDir, clusterName, dataDir string, topo *topology.Topology) error {

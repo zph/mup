@@ -2,12 +2,15 @@ package deploy
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
 	"github.com/zph/mup/pkg/executor"
 	"github.com/zph/mup/pkg/plan"
 	"github.com/zph/mup/pkg/simulation"
@@ -141,4 +144,149 @@ func TestGeneratePlan_TemplateCacheHitSkipsAddShard(t *testing.T) {
 	assert.True(t, foundRestore, "prepare should restore cached template data")
 	assert.True(t, foundMongosInDeploy, "deploy should start mongos alongside mongods on cache hit")
 	assert.False(t, foundAddShard, "initialize should skip add_shard on cache hit")
+}
+
+// LOCAL-065 exercises orchestration and the actual production fallback policy.
+type fakeFsyncClient struct {
+	lockErr, unlockErr, disconnectErr error
+	locks, unlocks, disconnects       int
+	cleanupCanceled                   bool
+}
+
+func (f *fakeFsyncClient) Lock(context.Context) error { f.locks++; return f.lockErr }
+
+func (f *fakeFsyncClient) Unlock(ctx context.Context) error {
+	f.unlocks++
+	f.cleanupCanceled = ctx.Err() != nil
+	return f.unlockErr
+}
+
+func (f *fakeFsyncClient) Disconnect(ctx context.Context) error {
+	f.disconnects++
+	f.cleanupCanceled = f.cleanupCanceled || ctx.Err() != nil
+	return f.disconnectErr
+}
+
+func TestTemplateCache_FsyncUnlockErrorPropagates(t *testing.T) {
+	for _, scenario := range []string{"unlock_failure", "partial_lock_and_unlock_failure", "save_and_unlock_failure", "disconnect_failure", "canceled_context", "success"} {
+		t.Run("LOCAL-065/"+scenario, func(t *testing.T) {
+			sentinel := errors.New("cleanup failed")
+			lockErr := errors.New("lock failed")
+			saveErr := errors.New("save failed")
+			a, b := &fakeFsyncClient{}, &fakeFsyncClient{}
+			if scenario != "success" && scenario != "disconnect_failure" {
+				a.unlockErr = sentinel
+			}
+			if scenario == "disconnect_failure" {
+				a.disconnectErr = sentinel
+			}
+			if scenario == "partial_lock_and_unlock_failure" {
+				b.lockErr = lockErr
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if scenario == "canceled_context" {
+				cancel()
+			}
+			saves, fallbacks := 0, 0
+			err := snapshotWithFallback(func() error {
+				return snapshotFsync(ctx, []string{"a", "b"}, func(_ context.Context, h string) (fsyncClient, error) {
+					if h == "a" {
+						return a, nil
+					}
+					return b, nil
+				}, func() error {
+					saves++
+					if scenario == "save_and_unlock_failure" {
+						return saveErr
+					}
+					return nil
+				})
+			}, func() error { fallbacks++; return nil })
+			if scenario == "success" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, sentinel)
+				require.True(t, strings.Contains(err.Error(), "a"))
+			}
+			if scenario == "partial_lock_and_unlock_failure" {
+				require.ErrorIs(t, err, lockErr)
+				require.Zero(t, saves)
+				require.Zero(t, b.unlocks)
+			} else {
+				require.Equal(t, 1, saves)
+				require.Equal(t, 1, b.unlocks)
+			}
+			if scenario == "save_and_unlock_failure" {
+				require.ErrorIs(t, err, saveErr)
+			}
+			require.Zero(t, fallbacks)
+			require.Equal(t, 1, a.unlocks)
+			require.Equal(t, 1, a.disconnects)
+			require.Equal(t, 1, b.disconnects)
+			require.False(t, a.cleanupCanceled)
+			require.False(t, b.cleanupCanceled)
+		})
+	}
+}
+
+func TestTemplateCache_FsyncFallback(t *testing.T) {
+	t.Run("LOCAL-065", func(t *testing.T) {
+		lockErr := errors.New("lock")
+		fallbackErr := errors.New("fallback")
+		calls := 0
+		client := &fakeFsyncClient{lockErr: lockErr}
+		require.NoError(t, snapshotWithFallback(func() error {
+			return snapshotFsync(context.Background(), []string{"host"}, func(context.Context, string) (fsyncClient, error) { return client, nil }, func() error { t.Error("save after lock failure"); return nil })
+		}, func() error { require.Equal(t, 1, client.disconnects); calls++; return nil }))
+		require.Equal(t, 1, calls)
+		err := snapshotWithFallback(func() error { return lockErr }, func() error { return fallbackErr })
+		require.ErrorIs(t, err, lockErr)
+		require.ErrorIs(t, err, fallbackErr)
+	})
+}
+
+func TestTemplateCache_KeyPreservesMemberOrder(t *testing.T) {
+	t.Run("LOCAL-066", func(t *testing.T) {
+		require.Equal(t, 2, templateCacheSchemaVersion)
+		for _, config := range []bool{false, true} {
+			topo := &topology.Topology{}
+			if config {
+				topo.ConfigSvr = []topology.ConfigNode{{Port: 30001}, {Port: 30002}}
+			} else {
+				topo.Mongod = []topology.MongodNode{{Port: 30001}, {Port: 30002}}
+			}
+			firstMap := map[string]any{}
+			firstMap["z"] = 1
+			firstMap["a"] = 2
+			secondMap := map[string]any{}
+			secondMap["a"] = 2
+			secondMap["z"] = 1
+			if config {
+				topo.ConfigSvr[0].RuntimeConfig = firstMap
+			} else {
+				topo.Mongod[0].RuntimeConfig = firstMap
+			}
+			key, err := ComputeTemplateKey(VariantMongo, "8.0", "/bin", topo)
+			require.NoError(t, err)
+			if config {
+				topo.ConfigSvr[0].RuntimeConfig = secondMap
+			} else {
+				topo.Mongod[0].RuntimeConfig = secondMap
+			}
+			again, err := ComputeTemplateKey(VariantMongo, "8.0", "/bin", topo)
+			require.NoError(t, err)
+			require.Equal(t, key, again)
+			if config {
+				require.Equal(t, 30001, topo.ConfigSvr[0].Port)
+				topo.ConfigSvr[0], topo.ConfigSvr[1] = topo.ConfigSvr[1], topo.ConfigSvr[0]
+			} else {
+				require.Equal(t, 30001, topo.Mongod[0].Port)
+				topo.Mongod[0], topo.Mongod[1] = topo.Mongod[1], topo.Mongod[0]
+			}
+			swapped, err := ComputeTemplateKey(VariantMongo, "8.0", "/bin", topo)
+			require.NoError(t, err)
+			require.NotEqual(t, key, swapped)
+		}
+	})
 }
